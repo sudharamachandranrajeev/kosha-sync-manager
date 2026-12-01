@@ -113,8 +113,15 @@ pub struct Kosha {
 
 /// A folder name as it appears in the index: plain, no separators.
 fn check_root(root: &str) -> Result<()> {
-    if root.is_empty() || root.len() > 200 || root.contains(['/', '\\', '\0']) || root == "." || root == ".." {
-        return Err(Error::Message(format!("'{root}' cannot be a folder name in Kosha")));
+    if root.is_empty()
+        || root.len() > 200
+        || root.contains(['/', '\\', '\0'])
+        || root == "."
+        || root == ".."
+    {
+        return Err(Error::Message(format!(
+            "'{root}' cannot be a folder name in Kosha"
+        )));
     }
     Ok(())
 }
@@ -136,7 +143,11 @@ fn safe_join(dir: &Path, rel: &str) -> Option<PathBuf> {
         out.push(part);
     }
     // Belt and braces: every component must be a plain name.
-    out.strip_prefix(dir).ok()?.components().all(|c| matches!(c, Component::Normal(_))).then_some(out)
+    out.strip_prefix(dir)
+        .ok()?
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then_some(out)
 }
 
 fn rel_path(dir: &Path, path: &Path) -> Option<String> {
@@ -162,7 +173,11 @@ fn mtime_ns(m: &std::fs::Metadata) -> i64 {
 }
 
 fn to_time(ns: i64) -> SystemTime {
-    if ns >= 0 { UNIX_EPOCH + Duration::from_nanos(ns as u64) } else { UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs()) }
+    if ns >= 0 {
+        UNIX_EPOCH + Duration::from_nanos(ns as u64)
+    } else {
+        UNIX_EPOCH - Duration::from_nanos(ns.unsigned_abs())
+    }
 }
 
 #[cfg(unix)]
@@ -179,8 +194,16 @@ fn is_exec(_: &std::fs::Metadata) -> bool {
 fn set_exec(f: &File, exec: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = f.metadata()?.permissions().mode();
-    let want = if exec { mode | ((mode & 0o444) >> 2) } else { mode & !0o111 };
-    if want != mode { f.set_permissions(std::fs::Permissions::from_mode(want)) } else { Ok(()) }
+    let want = if exec {
+        mode | ((mode & 0o444) >> 2)
+    } else {
+        mode & !0o111
+    };
+    if want != mode {
+        f.set_permissions(std::fs::Permissions::from_mode(want))
+    } else {
+        Ok(())
+    }
 }
 #[cfg(not(unix))]
 fn set_exec(_: &File, _: bool) -> std::io::Result<()> {
@@ -194,15 +217,29 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 }
 
 fn conflict_name(target: &Path, device: &str) -> PathBuf {
-    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = target.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-    let short: String = device.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let short: String = device
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(6)
+        .collect();
     target.with_file_name(format!("{stem}.kosha-conflict-{short}-{}{ext}", now_secs()))
 }
 
 impl Kosha {
     pub fn new(home: &Path, hub: Hub) -> Kosha {
-        Kosha { home: home.to_path_buf(), hub }
+        Kosha {
+            home: home.to_path_buf(),
+            hub,
+        }
     }
 
     /// Kosha with its state in `home` and its secrets in the system keyring.
@@ -221,12 +258,17 @@ impl Kosha {
     /// The storage server: `KOSHA_TELDRIVE_URL` and `KOSHA_TELDRIVE_KEY` if both are set, else
     /// the one saved in the Brahma account by [`Kosha::connect`].
     fn storage(&self) -> Result<Teldrive> {
-        if let (Ok(url), Ok(key)) = (std::env::var("KOSHA_TELDRIVE_URL"), std::env::var("KOSHA_TELDRIVE_KEY")) {
+        if let (Ok(url), Ok(key)) = (
+            std::env::var("KOSHA_TELDRIVE_URL"),
+            std::env::var("KOSHA_TELDRIVE_KEY"),
+        ) {
             return Teldrive::new(&url, &key);
         }
         match self.hub.storage()? {
             Some(s) => Teldrive::new(&s.url, &s.api_key),
-            None => Err(Error::Message("No storage server yet: run `kosha connect` on one device first.".into())),
+            None => Err(Error::Message(
+                "No storage server yet: run `kosha connect` on one device first.".into(),
+            )),
         }
     }
 
@@ -236,7 +278,10 @@ impl Kosha {
         let td = Teldrive::new(url, api_key)?;
         td.check()?;
         td.folder(PACKS_FOLDER)?;
-        self.hub.set_storage(&Storage { url: url.trim().to_string(), api_key: api_key.trim().to_string() })?;
+        self.hub.set_storage(&Storage {
+            url: url.trim().to_string(),
+            api_key: api_key.trim().to_string(),
+        })?;
         self.hub.sync()?;
         Ok(())
     }
@@ -246,24 +291,61 @@ impl Kosha {
     }
 
     /// Upload a spooled pack, resuming its session if it has one. Returns teldrive's file id.
-    fn send_spooled(&self, td: &Teldrive, folder: &str, id: &str, progress: Progress) -> Result<(String, SpoolMeta)> {
+    fn send_spooled(
+        &self,
+        td: &Teldrive,
+        folder: &str,
+        id: &str,
+        progress: Progress,
+    ) -> Result<(String, SpoolMeta)> {
         let dir = self.spool();
         let meta_path = dir.join(format!("{id}.json"));
-        let mut meta: SpoolMeta =
-            serde_json::from_slice(&std::fs::read(&meta_path)?).map_err(|e| Error::Message(format!("spool {id}: {e}")))?;
+        let mut meta: SpoolMeta = serde_json::from_slice(&std::fs::read(&meta_path)?)
+            .map_err(|e| Error::Message(format!("spool {id}: {e}")))?;
         let data = std::fs::read(dir.join(format!("{id}.kp")))?;
         if data.len() as u64 != meta.size || blake3::hash(&data).to_hex().as_str() != meta.hash {
             return Err(Error::Integrity(format!("spooled pack {id} is damaged")));
         }
-        let session = meta.session.clone();
-        let mut keep = |session: &str| -> Result<()> {
-            meta.session = Some(session.to_string());
-            write_atomic(&meta_path, &serde_json::to_vec(&meta).map_err(|e| Error::Message(e.to_string()))?)
-        };
-        let remote = td.upload(folder, &format!("{id}.kp"), &data, session.as_deref(), &mut keep, &mut |no, of| {
-            if progress(&Event::Part { pack: id, no, of }) { Ok(()) } else { Err(Error::Stopped) }
-        })?;
-        Ok((remote, meta))
+        let mut session = meta.session.clone();
+        let mut name = format!("{id}.kp");
+        loop {
+            let resumed = session.is_some();
+            let mut keep = |s: &str| -> Result<()> {
+                meta.session = Some(s.to_string());
+                write_atomic(
+                    &meta_path,
+                    &serde_json::to_vec(&meta).map_err(|e| Error::Message(e.to_string()))?,
+                )
+            };
+            let remote = td.upload(
+                folder,
+                &name,
+                &data,
+                session.as_deref(),
+                &mut keep,
+                &mut |no, of| {
+                    if progress(&Event::Part { pack: id, no, of }) {
+                        Ok(())
+                    } else {
+                        Err(Error::Stopped)
+                    }
+                },
+            )?;
+            if !resumed {
+                return Ok((remote, meta));
+            }
+            // Parts sent before an interruption were checked on arrival, but what happened to
+            // them while the transfer was broken off is not known: read the pack back once.
+            let ok = td
+                .read_all(&remote, meta.size)
+                .is_ok_and(|b| blake3::hash(&b).to_hex().as_str() == meta.hash);
+            if ok {
+                return Ok((remote, meta));
+            }
+            td.trash(&remote)?;
+            session = None;
+            name = format!("{id}.{}.kp", &crate::random_id()[..8]);
+        }
     }
 
     fn drop_spooled(&self, id: &str) {
@@ -272,10 +354,20 @@ impl Kosha {
     }
 
     /// Finish packs left in the spool by an interrupted push.
-    fn finish_spool(&self, td: &Teldrive, folder: &str, local: &mut Local, progress: Progress) -> Result<u64> {
+    fn finish_spool(
+        &self,
+        td: &Teldrive,
+        folder: &str,
+        local: &mut Local,
+        progress: Progress,
+    ) -> Result<u64> {
         let dir = self.spool();
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(0) };
-        let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Ok(0);
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
         names.sort();
         let device = self.hub.device_id()?;
         let mut sent = 0;
@@ -287,13 +379,21 @@ impl Kosha {
                 }
                 continue;
             }
-            let Some(id) = name.strip_suffix(".json") else { continue };
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
             if !dir.join(format!("{id}.kp")).exists() || self.hub.has_pack(id)? {
                 self.drop_spooled(id);
                 continue;
             }
             let (remote, meta) = self.send_spooled(td, folder, id, progress)?;
-            let row = PackRow { remote, size: meta.size, hash: meta.hash.clone(), device: device.clone(), created: now_secs() };
+            let row = PackRow {
+                remote,
+                size: meta.size,
+                hash: meta.hash.clone(),
+                device: device.clone(),
+                created: now_secs(),
+            };
             self.hub.record(Some((id, &row)), &[])?;
             local.add_chunks(&meta.refs)?;
             self.drop_spooled(id);
@@ -303,7 +403,13 @@ impl Kosha {
     }
 
     /// Send the folder `dir` as Kosha folder `root`.
-    pub fn push(&self, root: &str, dir: &Path, opts: PushOptions, progress: Progress) -> Result<PushReport> {
+    pub fn push(
+        &self,
+        root: &str,
+        dir: &Path,
+        opts: PushOptions,
+        progress: Progress,
+    ) -> Result<PushReport> {
         check_root(root)?;
         if !dir.is_dir() {
             return Err(Error::Message(format!("{} is not a folder", dir.display())));
@@ -342,7 +448,10 @@ impl Kosha {
         };
         let mut seen: HashSet<String> = HashSet::new();
         let mut unreadable = false;
-        for entry in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name() {
+        for entry in walkdir::WalkDir::new(dir)
+            .follow_links(false)
+            .sort_by_file_name()
+        {
             let entry = match entry {
                 Ok(e) => e,
                 Err(e) => {
@@ -354,17 +463,26 @@ impl Kosha {
             if entry.depth() == 0 || entry.file_type().is_dir() {
                 continue;
             }
-            if entry.file_name().to_str().is_some_and(|n| n.starts_with(TMP_PREFIX)) {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(TMP_PREFIX))
+            {
                 continue;
             }
             let Some(rel) = rel_path(dir, entry.path()) else {
-                p.report.skipped.push(format!("{} (name is not valid UTF-8)", entry.path().display()));
+                p.report.skipped.push(format!(
+                    "{} (name is not valid UTF-8)",
+                    entry.path().display()
+                ));
                 unreadable = true;
                 continue;
             };
             if !entry.file_type().is_file() {
                 if entry.file_type().is_symlink() {
-                    p.report.skipped.push(format!("{rel} (link; links are not synced yet)"));
+                    p.report
+                        .skipped
+                        .push(format!("{rel} (link; links are not synced yet)"));
                 }
                 continue;
             }
@@ -387,9 +505,16 @@ impl Kosha {
             }
             match p.add_file(entry.path(), &rel, size, mtime, exec, progress) {
                 Ok(true) => {
-                    if old.is_some() { p.report.changed += 1 } else { p.report.new += 1 }
+                    if old.is_some() {
+                        p.report.changed += 1
+                    } else {
+                        p.report.new += 1
+                    }
                 }
-                Ok(false) => p.report.skipped.push(format!("{rel} (changed while being read; next run)")),
+                Ok(false) => p
+                    .report
+                    .skipped
+                    .push(format!("{rel} (changed while being read; next run)")),
                 Err(Error::Io(e)) => p.report.skipped.push(format!("{rel} ({e})")),
                 Err(e) => return Err(e),
             }
@@ -398,14 +523,23 @@ impl Kosha {
         p.write_ready()?;
 
         // Deletions.
-        let gone: Vec<&(String, FileRow)> =
-            existing.iter().filter(|(path, (_, r))| r.deleted.is_none() && !seen.contains(*path)).map(|(_, v)| v).collect();
-        let live = existing.values().filter(|(_, r)| r.deleted.is_none()).count();
+        let gone: Vec<&(String, FileRow)> = existing
+            .iter()
+            .filter(|(path, (_, r))| r.deleted.is_none() && !seen.contains(*path))
+            .map(|(_, v)| v)
+            .collect();
+        let live = existing
+            .values()
+            .filter(|(_, r)| r.deleted.is_none())
+            .count();
         if !gone.is_empty() {
             let reason = if unreadable {
                 Some("part of the folder could not be read".to_string())
             } else if gone.len() > 20 && gone.len() * 10 > live && !opts.allow_mass_delete {
-                Some(format!("{} of {live} files would be deleted at once", gone.len()))
+                Some(format!(
+                    "{} of {live} files would be deleted at once",
+                    gone.len()
+                ))
             } else {
                 None
             };
@@ -417,7 +551,15 @@ impl Kosha {
                 let rows: Vec<(String, FileRow)> = gone
                     .iter()
                     .map(|(id, r)| {
-                        (id.clone(), FileRow { deleted: Some(now), updated: now, device: device.clone(), ..r.clone() })
+                        (
+                            id.clone(),
+                            FileRow {
+                                deleted: Some(now),
+                                updated: now,
+                                device: device.clone(),
+                                ..r.clone()
+                            },
+                        )
                     })
                     .collect();
                 for batch in rows.chunks(ROW_BATCH) {
@@ -444,7 +586,12 @@ impl Kosha {
         let mut report = PullReport::default();
         clean_tmp(dir);
 
-        let mut rows: Vec<FileRow> = self.hub.files()?.into_values().filter(|r| r.root == root).collect();
+        let mut rows: Vec<FileRow> = self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.root == root)
+            .collect();
         report.deleted_elsewhere = rows
             .iter()
             .filter(|r| r.deleted.is_some() && safe_join(dir, &r.path).is_some_and(|p| p.exists()))
@@ -460,24 +607,41 @@ impl Kosha {
                 continue;
             };
             match std::fs::symlink_metadata(&target) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => todo.push((row, target, false)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    todo.push((row, target, false))
+                }
                 Err(e) => report.skipped.push(format!("{} ({e})", row.path)),
-                Ok(m) if !m.is_file() => report.skipped.push(format!("{} (a folder or link is in the way)", row.path)),
+                Ok(m) if !m.is_file() => report
+                    .skipped
+                    .push(format!("{} (a folder or link is in the way)", row.path)),
                 Ok(m) => {
                     let (size, mtime) = (m.len(), mtime_ns(&m));
-                    let base = Baseline { size: row.size, mtime_ns: row.mtime_ns, hash: row.hash.clone() };
+                    let base = Baseline {
+                        size: row.size,
+                        mtime_ns: row.mtime_ns,
+                        hash: row.hash.clone(),
+                    };
                     if size == row.size && mtime == row.mtime_ns {
                         report.same += 1;
                         same.push((row.path.clone(), base));
                         continue;
                     }
-                    if size == row.size && hash_file(&target).ok().as_deref() == Some(row.hash.as_str()) {
+                    if size == row.size
+                        && hash_file(&target).ok().as_deref() == Some(row.hash.as_str())
+                    {
                         report.same += 1;
-                        same.push((row.path.clone(), Baseline { mtime_ns: mtime, ..base }));
+                        same.push((
+                            row.path.clone(),
+                            Baseline {
+                                mtime_ns: mtime,
+                                ..base
+                            },
+                        ));
                         continue;
                     }
-                    let unchanged_here =
-                        local.baseline(root, &row.path)?.is_some_and(|b| b.size == size && b.mtime_ns == mtime);
+                    let unchanged_here = local
+                        .baseline(root, &row.path)?
+                        .is_some_and(|b| b.size == size && b.mtime_ns == mtime);
                     if unchanged_here {
                         todo.push((row, target, false));
                     } else {
@@ -492,7 +656,9 @@ impl Kosha {
         // Fetch in storage order, so whole packs are read once.
         let loc = |r: &FileRow| -> (String, u64) {
             let first = r.manifest.as_ref().or(r.chunks.first());
-            first.map(|c| (c.pack().to_string(), c.offset())).unwrap_or_default()
+            first
+                .map(|c| (c.pack().to_string(), c.offset()))
+                .unwrap_or_default()
         };
         todo.sort_by_key(|(r, _, _)| loc(r));
         let mut need: HashMap<String, u64> = HashMap::new();
@@ -505,27 +671,49 @@ impl Kosha {
                 *need.entry(m.pack().to_string()).or_default() += r.size;
             }
         }
-        let mut fetch = Fetcher { td: &td, packs: &packs, need, cache: VecDeque::new(), fetched: 0 };
+        let mut fetch = Fetcher {
+            td: &td,
+            packs: &packs,
+            need,
+            cache: VecDeque::new(),
+            fetched: 0,
+        };
         let mut done: Vec<(String, Baseline)> = Vec::new();
         for (row, dest, conflict) in todo {
             match write_file(&keys, &mut fetch, &row, &dest) {
                 Ok(()) => {
                     if conflict {
-                        let copy = dest.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                        if !progress(&Event::Conflict { path: &row.path, copy: &copy }) {
+                        let copy = dest
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !progress(&Event::Conflict {
+                            path: &row.path,
+                            copy: &copy,
+                        }) {
                             return Err(Error::Stopped);
                         }
                         report.conflicts.push(format!("{} -> {copy}", row.path));
                     } else {
                         report.pulled += 1;
-                        done.push((row.path.clone(), Baseline { size: row.size, mtime_ns: row.mtime_ns, hash: row.hash.clone() }));
+                        done.push((
+                            row.path.clone(),
+                            Baseline {
+                                size: row.size,
+                                mtime_ns: row.mtime_ns,
+                                hash: row.hash.clone(),
+                            },
+                        ));
                         if !progress(&Event::Pulled { path: &row.path }) {
                             local.set_baselines(root, &done)?;
                             return Err(Error::Stopped);
                         }
                     }
                 }
-                Err(e @ (Error::Integrity(_) | Error::Io(_))) => report.failed.push(format!("{} ({e})", row.path)),
+                Err(e @ (Error::Integrity(_) | Error::Io(_))) => {
+                    report.failed.push(format!("{} ({e})", row.path))
+                }
                 Err(e) => {
                     local.set_baselines(root, &done)?;
                     return Err(e);
@@ -547,12 +735,27 @@ impl Kosha {
         self.hub.sync()?;
         let td = self.storage()?;
         let packs = self.hub.packs()?;
-        let files: Vec<FileRow> = self.hub.files()?.into_values().filter(|r| r.deleted.is_none()).collect();
+        let files: Vec<FileRow> = self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.deleted.is_none())
+            .collect();
         let mut report = VerifyReport::default();
 
         for r in &files {
-            if let Some(c) = r.manifest.iter().chain(r.chunks.iter()).find(|c| !packs.contains_key(c.pack())) {
-                report.files_bad.push(format!("{}/{} (pack {} is not in the index)", r.root, r.path, c.pack()));
+            if let Some(c) = r
+                .manifest
+                .iter()
+                .chain(r.chunks.iter())
+                .find(|c| !packs.contains_key(c.pack()))
+            {
+                report.files_bad.push(format!(
+                    "{}/{} (pack {} is not in the index)",
+                    r.root,
+                    r.path,
+                    c.pack()
+                ));
             }
         }
 
@@ -561,15 +764,32 @@ impl Kosha {
             for p in packs.keys() {
                 need.insert(p.clone(), u64::MAX / 8);
             }
-            let mut fetch = Fetcher { td: &td, packs: &packs, need, cache: VecDeque::new(), fetched: 0 };
+            let mut fetch = Fetcher {
+                td: &td,
+                packs: &packs,
+                need,
+                cache: VecDeque::new(),
+                fetched: 0,
+            };
             let mut sorted: Vec<&FileRow> = files.iter().collect();
-            sorted.sort_by_key(|r| r.manifest.as_ref().or(r.chunks.first()).map(|c| (c.pack().to_string(), c.offset())));
+            sorted.sort_by_key(|r| {
+                r.manifest
+                    .as_ref()
+                    .or(r.chunks.first())
+                    .map(|c| (c.pack().to_string(), c.offset()))
+            });
             for r in sorted {
                 report.files_checked += 1;
                 if let Err(e) = rebuild_hash(&keys, &mut fetch, r).and_then(|h| {
-                    if h == r.hash { Ok(()) } else { Err(Error::Integrity("contents do not match the hash".into())) }
+                    if h == r.hash {
+                        Ok(())
+                    } else {
+                        Err(Error::Integrity("contents do not match the hash".into()))
+                    }
                 }) {
-                    report.files_bad.push(format!("{}/{} ({e})", r.root, r.path));
+                    report
+                        .files_bad
+                        .push(format!("{}/{} ({e})", r.root, r.path));
                 }
             }
         }
@@ -600,7 +820,12 @@ impl Kosha {
     /// Each folder in the index: its name, live files and their total size.
     pub fn folders(&self) -> Result<Vec<(String, u64, u64)>> {
         let mut by: HashMap<String, (u64, u64)> = HashMap::new();
-        for r in self.hub.files()?.into_values().filter(|r| r.deleted.is_none()) {
+        for r in self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.deleted.is_none())
+        {
             let e = by.entry(r.root).or_default();
             e.0 += 1;
             e.1 += r.size;
@@ -633,8 +858,16 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Remove temporary files a killed pull left behind.
 fn clean_tmp(dir: &Path) {
-    for e in walkdir::WalkDir::new(dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
-        if e.file_type().is_file() && e.file_name().to_str().is_some_and(|n| n.starts_with(TMP_PREFIX)) {
+    for e in walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if e.file_type().is_file()
+            && e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(TMP_PREFIX))
+        {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -644,8 +877,9 @@ fn clean_tmp(dir: &Path) {
 fn chunk_list(keys: &Keys, fetch: &mut Fetcher, row: &FileRow) -> Result<Vec<ChunkRef>> {
     match &row.manifest {
         Some(m) => {
-            let plain = keys.open(m.id(), &fetch.get(m)?)?;
-            serde_json::from_slice(&plain).map_err(|e| Error::Integrity(format!("manifest of {}: {e}", row.path)))
+            let plain = fetch.open(keys, m)?;
+            serde_json::from_slice(&plain)
+                .map_err(|e| Error::Integrity(format!("manifest of {}: {e}", row.path)))
         }
         None => Ok(row.chunks.clone()),
     }
@@ -654,25 +888,30 @@ fn chunk_list(keys: &Keys, fetch: &mut Fetcher, row: &FileRow) -> Result<Vec<Chu
 fn rebuild_hash(keys: &Keys, fetch: &mut Fetcher, row: &FileRow) -> Result<String> {
     let mut h = blake3::Hasher::new();
     for c in chunk_list(keys, fetch, row)? {
-        h.update(&keys.open(c.id(), &fetch.get(&c)?)?);
+        h.update(&fetch.open(keys, &c)?);
     }
     Ok(h.finalize().to_hex().to_string())
 }
 
 fn write_file(keys: &Keys, fetch: &mut Fetcher, row: &FileRow, dest: &Path) -> Result<()> {
-    let parent = dest.parent().ok_or_else(|| Error::Message("no parent folder".into()))?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| Error::Message("no parent folder".into()))?;
     std::fs::create_dir_all(parent)?;
     let tmp = parent.join(format!("{TMP_PREFIX}{}", crate::random_id()));
     let result = (|| -> Result<()> {
         let mut f = File::create(&tmp)?;
         let mut h = blake3::Hasher::new();
         for c in chunk_list(keys, fetch, row)? {
-            let plain = keys.open(c.id(), &fetch.get(&c)?)?;
+            let plain = fetch.open(keys, &c)?;
             h.update(&plain);
             f.write_all(&plain)?;
         }
         if h.finalize().to_hex().as_str() != row.hash {
-            return Err(Error::Integrity(format!("{} does not match its hash", row.path)));
+            return Err(Error::Integrity(format!(
+                "{} does not match its hash",
+                row.path
+            )));
         }
         set_exec(&f, row.exec)?;
         f.set_modified(to_time(row.mtime_ns))?;
@@ -701,11 +940,32 @@ struct Fetcher<'a> {
 }
 
 impl Fetcher<'_> {
+    /// The plain bytes of a chunk; errors say where the chunk was meant to be.
+    fn open(&mut self, keys: &Keys, c: &ChunkRef) -> Result<Vec<u8>> {
+        let sealed = self.get(c)?;
+        keys.open(c.id(), &sealed).map_err(|e| match e {
+            Error::Integrity(m) => Error::Integrity(format!(
+                "{m} (pack {}, offset {}, {} bytes)",
+                c.pack(),
+                c.offset(),
+                c.len()
+            )),
+            e => e,
+        })
+    }
+
     fn get(&mut self, c: &ChunkRef) -> Result<Vec<u8>> {
-        let p = self.packs.get(c.pack()).ok_or_else(|| Error::Integrity(format!("pack {} is not in the index", c.pack())))?;
+        let p = self
+            .packs
+            .get(c.pack())
+            .ok_or_else(|| Error::Integrity(format!("pack {} is not in the index", c.pack())))?;
         let (start, end) = (c.offset(), c.offset() + c.len() as u64);
         if end > p.size {
-            return Err(Error::Integrity(format!("chunk {} lies outside pack {}", c.id(), c.pack())));
+            return Err(Error::Integrity(format!(
+                "chunk {} lies outside pack {}",
+                c.id(),
+                c.pack()
+            )));
         }
         if let Some((_, buf)) = self.cache.iter().find(|(id, _)| id == c.pack()) {
             return Ok(buf[start as usize..end as usize].to_vec());
@@ -715,7 +975,10 @@ impl Fetcher<'_> {
             let buf = self.td.read_all(&p.remote, p.size)?;
             self.fetched += buf.len() as u64;
             if blake3::hash(&buf).to_hex().as_str() != p.hash {
-                return Err(Error::Integrity(format!("pack {} does not match its hash", c.pack())));
+                return Err(Error::Integrity(format!(
+                    "pack {} does not match its hash",
+                    c.pack()
+                )));
             }
             let out = buf[start as usize..end as usize].to_vec();
             if self.cache.len() >= PACK_CACHE {
@@ -769,7 +1032,15 @@ impl Pusher<'_> {
     }
 
     /// Chunk one file. `Ok(false)`: it changed while being read, so it is left for next time.
-    fn add_file(&mut self, path: &Path, rel: &str, size: u64, mtime: i64, exec: bool, progress: Progress) -> Result<bool> {
+    fn add_file(
+        &mut self,
+        path: &Path,
+        rel: &str,
+        size: u64,
+        mtime: i64,
+        exec: bool,
+        progress: Progress,
+    ) -> Result<bool> {
         let mut f = File::open(path)?;
         let mut h = blake3::Hasher::new();
         let mut refs = Vec::new();
@@ -816,8 +1087,16 @@ impl Pusher<'_> {
             deleted: None,
         };
         let id = self.keys.row_id(self.root, rel);
-        let base = Baseline { size, mtime_ns: mtime, hash };
-        let needs_open = row.manifest.iter().chain(row.chunks.iter()).any(|c| c.pack() == self.pack.id);
+        let base = Baseline {
+            size,
+            mtime_ns: mtime,
+            hash,
+        };
+        let needs_open = row
+            .manifest
+            .iter()
+            .chain(row.chunks.iter())
+            .any(|c| c.pack() == self.pack.id);
         if needs_open {
             self.waiting.push((id, row, base));
         } else {
@@ -833,9 +1112,14 @@ impl Pusher<'_> {
         if self.ready.is_empty() {
             return Ok(());
         }
-        let rows: Vec<(String, FileRow)> = self.ready.iter().map(|(i, r, _)| (i.clone(), r.clone())).collect();
+        let rows: Vec<(String, FileRow)> = self
+            .ready
+            .iter()
+            .map(|(i, r, _)| (i.clone(), r.clone()))
+            .collect();
         self.kosha.hub.record(None, &rows)?;
-        let bases: Vec<(String, Baseline)> = self.ready.drain(..).map(|(_, r, b)| (r.path, b)).collect();
+        let bases: Vec<(String, Baseline)> =
+            self.ready.drain(..).map(|(_, r, b)| (r.path, b)).collect();
         self.local.set_baselines(self.root, &bases)?;
         Ok(())
     }
@@ -848,15 +1132,39 @@ impl Pusher<'_> {
         let pack = std::mem::take(&mut self.pack);
         let dir = self.kosha.spool();
         std::fs::create_dir_all(&dir)?;
-        let meta = SpoolMeta { hash: pack.hash(), size: pack.buf.len() as u64, refs: pack.refs.clone(), session: None };
+        let meta = SpoolMeta {
+            hash: pack.hash(),
+            size: pack.buf.len() as u64,
+            refs: pack.refs.clone(),
+            session: None,
+        };
         write_atomic(&dir.join(format!("{}.kp", pack.id)), &pack.buf)?;
-        write_atomic(&dir.join(format!("{}.json", pack.id)), &serde_json::to_vec(&meta).map_err(|e| Error::Message(e.to_string()))?)?;
-        let (remote, meta) = self.kosha.send_spooled(self.td, self.folder, &pack.id, progress)?;
-        let row = PackRow { remote, size: meta.size, hash: meta.hash, device: self.device.to_string(), created: now_secs() };
-        let rows: Vec<(String, FileRow)> = self.waiting.iter().map(|(i, r, _)| (i.clone(), r.clone())).collect();
+        write_atomic(
+            &dir.join(format!("{}.json", pack.id)),
+            &serde_json::to_vec(&meta).map_err(|e| Error::Message(e.to_string()))?,
+        )?;
+        let (remote, meta) = self
+            .kosha
+            .send_spooled(self.td, self.folder, &pack.id, progress)?;
+        let row = PackRow {
+            remote,
+            size: meta.size,
+            hash: meta.hash,
+            device: self.device.to_string(),
+            created: now_secs(),
+        };
+        let rows: Vec<(String, FileRow)> = self
+            .waiting
+            .iter()
+            .map(|(i, r, _)| (i.clone(), r.clone()))
+            .collect();
         self.kosha.hub.record(Some((&pack.id, &row)), &rows)?;
         self.local.add_chunks(&pack.refs)?;
-        let bases: Vec<(String, Baseline)> = self.waiting.drain(..).map(|(_, r, b)| (r.path, b)).collect();
+        let bases: Vec<(String, Baseline)> = self
+            .waiting
+            .drain(..)
+            .map(|(_, r, b)| (r.path, b))
+            .collect();
         self.local.set_baselines(self.root, &bases)?;
         self.open.clear();
         self.kosha.drop_spooled(&pack.id);
@@ -864,7 +1172,10 @@ impl Pusher<'_> {
         self.report.bytes_sent += row.size;
         // Make the progress durable on the server as well.
         self.kosha.hub.sync()?;
-        if !progress(&Event::PackSent { pack: &pack.id, bytes: row.size }) {
+        if !progress(&Event::PackSent {
+            pack: &pack.id,
+            bytes: row.size,
+        }) {
             return Err(Error::Stopped);
         }
         Ok(())
@@ -878,8 +1189,20 @@ mod tests {
     #[test]
     fn paths_cannot_escape_the_folder() {
         let d = Path::new("/base");
-        assert_eq!(safe_join(d, "a/b.txt"), Some(PathBuf::from("/base/a/b.txt")));
-        for bad in ["", "/etc/passwd", "../x", "a/../../x", "a//b", "./a", "a\\..\\b", "a/\0"] {
+        assert_eq!(
+            safe_join(d, "a/b.txt"),
+            Some(PathBuf::from("/base/a/b.txt"))
+        );
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a//b",
+            "./a",
+            "a\\..\\b",
+            "a/\0",
+        ] {
             assert_eq!(safe_join(d, bad), None, "{bad:?}");
         }
         assert!(check_root("work").is_ok());

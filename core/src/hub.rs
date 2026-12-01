@@ -117,7 +117,9 @@ impl SecretStore for Keyring {
     }
     fn write(&self, key: &str, value: &str) -> std::result::Result<(), SyncError> {
         keyring_ready()?;
-        entry(key)?.set_password(value).map_err(|e| SyncError::Message(format!("keyring: {e}")))
+        entry(key)?
+            .set_password(value)
+            .map_err(|e| SyncError::Message(format!("keyring: {e}")))
     }
     fn delete(&self, key: &str) -> std::result::Result<(), SyncError> {
         keyring_ready()?;
@@ -131,10 +133,14 @@ impl SecretStore for Keyring {
 #[cfg(not(any(target_os = "linux", windows)))]
 impl SecretStore for Keyring {
     fn read(&self, _: &str) -> std::result::Result<Option<String>, SyncError> {
-        Err(SyncError::Message("no supported keyring on this system".into()))
+        Err(SyncError::Message(
+            "no supported keyring on this system".into(),
+        ))
     }
     fn write(&self, _: &str, _: &str) -> std::result::Result<(), SyncError> {
-        Err(SyncError::Message("no supported keyring on this system".into()))
+        Err(SyncError::Message(
+            "no supported keyring on this system".into(),
+        ))
     }
     fn delete(&self, _: &str) -> std::result::Result<(), SyncError> {
         Ok(())
@@ -182,27 +188,42 @@ fn platform() -> &'static str {
 
 fn with_store<T>(dir: &Path, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Result<T> {
     std::fs::create_dir_all(dir)?;
-    let lock = File::options().create(true).truncate(false).write(true).open(dir.join("brahma.lock"))?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("brahma.lock"))?;
     lock.lock()?;
     let conn = rusqlite::Connection::open(dir.join("brahma.db"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    let mut store = SyncStore::open(conn, Tables::new(&[], &[FILES, PACKS, SETTINGS])).map_err(err)?;
+    let mut store =
+        SyncStore::open(conn, Tables::new(&[], &[FILES, PACKS, SETTINGS])).map_err(err)?;
     let out = f(&mut store);
     drop(store);
     drop(lock);
     out
 }
 
-fn data<T: for<'de> Deserialize<'de>>(store: &SyncStore, table: &str, id: &str) -> Result<Option<T>> {
+fn data<T: for<'de> Deserialize<'de>>(
+    store: &SyncStore,
+    table: &str,
+    id: &str,
+) -> Result<Option<T>> {
     match store.get(table, id).map_err(err)?.filter(|r| !r.deleted) {
-        Some(r) => Ok(Some(serde_json::from_str(r.text("data")).map_err(|e| Error::Hub(format!("{table}/{id}: {e}")))?)),
+        Some(r) => Ok(Some(
+            serde_json::from_str(r.text("data"))
+                .map_err(|e| Error::Hub(format!("{table}/{id}: {e}")))?,
+        )),
         None => Ok(None),
     }
 }
 
 fn put<T: Serialize>(store: &mut SyncStore, table: &str, id: &str, value: &T) -> Result<()> {
     let mut values = Map::new();
-    values.insert("data".into(), Value::String(serde_json::to_string(value).map_err(|e| Error::Hub(e.to_string()))?));
+    values.insert(
+        "data".into(),
+        Value::String(serde_json::to_string(value).map_err(|e| Error::Hub(e.to_string()))?),
+    );
     store.put(table, id, values).map_err(err)
 }
 
@@ -224,7 +245,10 @@ impl Hub {
     }
 
     pub fn with_secrets(dir: &Path, secrets: impl SecretStore + Send + 'static) -> Hub {
-        Hub { dir: dir.to_path_buf(), account: Mutex::new(Account::new(Secrets(Box::new(secrets)), APP, platform())) }
+        Hub {
+            dir: dir.to_path_buf(),
+            account: Mutex::new(Account::new(Secrets(Box::new(secrets)), APP, platform())),
+        }
     }
 
     fn with_store<T>(&self, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Result<T> {
@@ -241,7 +265,10 @@ impl Hub {
 
     pub fn account(&self) -> Option<AccountInfo> {
         let s = self.acct().session().ok().flatten()?;
-        self.signed_in().then_some(AccountInfo { server: s.server, email: s.email })
+        self.signed_in().then_some(AccountInfo {
+            server: s.server,
+            email: s.email,
+        })
     }
 
     pub fn device_id(&self) -> Result<String> {
@@ -251,18 +278,30 @@ impl Hub {
     /// Sign in to the Brahma account the other Brahma apps use.
     pub fn sign_in(&self, server: &str, email: &str, password: &str) -> Result<()> {
         let device = self.device_id()?;
-        self.acct().sign_in(server.trim(), email, password, &device).map_err(err)
+        self.acct()
+            .sign_in(server.trim(), email, password, &device)
+            .map_err(err)
     }
 
     pub fn unlock_with_recovery_key(&self, key: &str) -> Result<()> {
         let device = self.device_id()?;
-        self.acct().unlock_with_recovery_key(key, &device).map_err(err)
+        self.acct()
+            .unlock_with_recovery_key(key, &device)
+            .map_err(err)
     }
 
     /// For tests: make the account (people normally make it in a Brahma app).
-    pub fn sign_up(&self, server: &str, email: &str, password: &str, invite: &str) -> Result<String> {
+    pub fn sign_up(
+        &self,
+        server: &str,
+        email: &str,
+        password: &str,
+        invite: &str,
+    ) -> Result<String> {
         let device = self.device_id()?;
-        self.acct().sign_up(server, email, password, invite, &device).map_err(err)
+        self.acct()
+            .sign_up(server, email, password, invite, &device)
+            .map_err(err)
     }
 
     /// Forget the account on this device; the rows stay on the server and other devices.
@@ -273,7 +312,10 @@ impl Hub {
 
     /// The account's data key, from which every Kosha key is derived.
     pub fn data_key(&self) -> Result<Zeroizing<[u8; 32]>> {
-        self.acct().data_key().map_err(err)?.ok_or_else(|| Error::Hub("not signed in to Brahma".into()))
+        self.acct()
+            .data_key()
+            .map_err(err)?
+            .ok_or_else(|| Error::Hub("not signed in to Brahma".into()))
     }
 
     /// Send what changed here and fetch what changed elsewhere. Returns how many rows came in.
@@ -313,7 +355,11 @@ impl Hub {
     }
 
     /// Write a pack row and then the file rows that need it, in one go.
-    pub fn record(&self, pack: Option<(&str, &PackRow)>, files: &[(String, FileRow)]) -> Result<()> {
+    pub fn record(
+        &self,
+        pack: Option<(&str, &PackRow)>,
+        files: &[(String, FileRow)],
+    ) -> Result<()> {
         self.with_store(|s| {
             if let Some((id, row)) = pack {
                 put(s, PACKS, id, row)?;
@@ -336,7 +382,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hub = Hub::with_secrets(dir.path(), MemorySecretStore::default());
         assert!(!hub.signed_in());
-        let p = PackRow { remote: "r".into(), size: 3, hash: "h".into(), device: "d".into(), created: 1 };
+        let p = PackRow {
+            remote: "r".into(),
+            size: 3,
+            hash: "h".into(),
+            device: "d".into(),
+            created: 1,
+        };
         let f = FileRow {
             root: "work".into(),
             path: "a.txt".into(),
@@ -350,7 +402,8 @@ mod tests {
             updated: 1,
             deleted: None,
         };
-        hub.record(Some(("p1", &p)), &[("f1".into(), f.clone())]).unwrap();
+        hub.record(Some(("p1", &p)), &[("f1".into(), f.clone())])
+            .unwrap();
         assert_eq!(hub.packs().unwrap()["p1"], p);
         assert_eq!(hub.files().unwrap()["f1"], f);
         assert!(hub.has_pack("p1").unwrap());

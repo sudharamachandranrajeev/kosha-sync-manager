@@ -87,7 +87,14 @@ fn idempotency_key() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = crate::hex(&b);
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 /// teldrive's checksum: BLAKE3 over the BLAKE3 digests of each 16 MiB block, in order.
@@ -104,7 +111,14 @@ fn retryable(s: StatusCode) -> bool {
 }
 
 fn retry_after(r: &Response) -> Option<Duration> {
-    let secs: u64 = r.headers().get("retry-after")?.to_str().ok()?.trim().parse().ok()?;
+    let secs: u64 = r
+        .headers()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     Some(Duration::from_secs(secs.min(300)))
 }
 
@@ -114,7 +128,12 @@ fn remote_error(what: &str, r: Response) -> Error {
         Ok(e) => (e.error.code, e.error.message),
         Err(_) => (String::new(), String::new()),
     };
-    Error::Remote { what: what.to_string(), status, code, message }
+    Error::Remote {
+        what: what.to_string(),
+        status,
+        code,
+        message,
+    }
 }
 
 impl Teldrive {
@@ -128,11 +147,17 @@ impl Teldrive {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Network(format!("could not start the network client ({e})")))?;
-        Ok(Teldrive { base: base.trim().trim_end_matches('/').to_string(), key: api_key.trim().to_string(), http })
+        Ok(Teldrive {
+            base: base.trim().trim_end_matches('/').to_string(),
+            key: api_key.trim().to_string(),
+            http,
+        })
     }
 
     fn req(&self, method: Method, path: &str) -> RequestBuilder {
-        self.http.request(method, format!("{}{path}", self.base)).header("X-Api-Key", &self.key)
+        self.http
+            .request(method, format!("{}{path}", self.base))
+            .header("X-Api-Key", &self.key)
     }
 
     /// Send, retrying what is worth retrying. Any other failure comes back as [`Error::Remote`].
@@ -146,7 +171,10 @@ impl Teldrive {
                     std::thread::sleep(retry_after(&r).unwrap_or(delay));
                 }
                 Ok(r) => return Err(remote_error(what, r)),
-                Err(e) if !last && (e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()) => {
+                Err(e)
+                    if !last
+                        && (e.is_timeout() || e.is_connect() || e.is_request() || e.is_body()) =>
+                {
                     std::thread::sleep(delay);
                 }
                 Err(e) => return Err(Error::Network(format!("{what}: {e}"))),
@@ -157,12 +185,15 @@ impl Teldrive {
     }
 
     fn json<T: for<'de> Deserialize<'de>>(what: &str, r: Response) -> Result<T> {
-        r.json().map_err(|e| Error::Network(format!("{what}: unexpected reply ({e})")))
+        r.json()
+            .map_err(|e| Error::Network(format!("{what}: unexpected reply ({e})")))
     }
 
     /// Checks the address and key.
     pub fn check(&self) -> Result<()> {
-        self.call("check the connection", || self.req(Method::GET, "/v1/files").query(&[("limit", "1")]))?;
+        self.call("check the connection", || {
+            self.req(Method::GET, "/v1/files").query(&[("limit", "1")])
+        })?;
         Ok(())
     }
 
@@ -188,7 +219,11 @@ impl Teldrive {
                 })?;
                 Self::json("list a folder", r)?
             };
-            out.extend(page.items.into_iter().filter(|e| e.status.is_empty() || e.status == "active"));
+            out.extend(
+                page.items
+                    .into_iter()
+                    .filter(|e| e.status.is_empty() || e.status == "active"),
+            );
             match page.next {
                 Some(c) if !c.is_empty() => cursor = Some(c),
                 _ => return Ok(out),
@@ -197,7 +232,10 @@ impl Teldrive {
     }
 
     pub fn find(&self, parent: Option<&str>, name: &str) -> Result<Option<Entry>> {
-        Ok(self.list(parent, Some(name))?.into_iter().find(|e| e.name == name))
+        Ok(self
+            .list(parent, Some(name))?
+            .into_iter()
+            .find(|e| e.name == name))
     }
 
     /// The id of folder `path` (like `/kosha/packs`), making any missing part of it.
@@ -207,7 +245,11 @@ impl Teldrive {
             let found = self.find(parent.as_deref(), name)?;
             let id = match found {
                 Some(e) if e.kind == "folder" => e.id,
-                Some(_) => return Err(Error::Message(format!("'{name}' on the storage server is a file, not a folder"))),
+                Some(_) => {
+                    return Err(Error::Message(format!(
+                        "'{name}' on the storage server is a file, not a folder"
+                    )));
+                }
                 None => {
                     let key = idempotency_key();
                     let body = match &parent {
@@ -215,14 +257,21 @@ impl Teldrive {
                         None => json!({"name": name}),
                     };
                     match self.call("make a folder", || {
-                        self.req(Method::POST, "/v1/folders").header("Idempotency-Key", &key).json(&body)
+                        self.req(Method::POST, "/v1/folders")
+                            .header("Idempotency-Key", &key)
+                            .json(&body)
                     }) {
                         Ok(r) => Self::json::<Entry>("make a folder", r)?.id,
                         // Made meanwhile by another device: use that one.
-                        Err(e) if e.status() == Some(409) => self
-                            .find(parent.as_deref(), name)?
-                            .ok_or_else(|| Error::Message(format!("folder '{name}' clashed but cannot be found")))?
-                            .id,
+                        Err(e) if e.status() == Some(409) => {
+                            self.find(parent.as_deref(), name)?
+                                .ok_or_else(|| {
+                                    Error::Message(format!(
+                                        "folder '{name}' clashed but cannot be found"
+                                    ))
+                                })?
+                                .id
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -247,13 +296,16 @@ impl Teldrive {
     ) -> Result<String> {
         let mut current: Option<Session> = None;
         if let Some(id) = session {
-            match self.call("look up an upload", || self.req(Method::GET, &format!("/v1/uploads/{id}"))) {
+            match self.call("look up an upload", || {
+                self.req(Method::GET, &format!("/v1/uploads/{id}"))
+            }) {
                 Ok(r) => {
                     let s: Session = Self::json("look up an upload", r)?;
                     if s.state == "completed"
-                        && let Some(f) = s.file_id {
-                            return Ok(f);
-                        }
+                        && let Some(f) = s.file_id
+                    {
+                        return Ok(f);
+                    }
                     if s.state == "open" {
                         current = Some(s);
                     }
@@ -277,7 +329,9 @@ impl Teldrive {
                     "preferredPartSize": PART,
                 });
                 let r = self.call("start an upload", || {
-                    self.req(Method::POST, "/v1/uploads").header("Idempotency-Key", &key).json(&body)
+                    self.req(Method::POST, "/v1/uploads")
+                        .header("Idempotency-Key", &key)
+                        .json(&body)
                 })?;
                 let s: Session = Self::json("start an upload", r)?;
                 keep(&s.id)?;
@@ -285,18 +339,28 @@ impl Teldrive {
             }
         };
         if s.part_size == 0 {
-            return Err(Error::Message("the storage server gave a part size of 0".into()));
+            return Err(Error::Message(
+                "the storage server gave a part size of 0".into(),
+            ));
         }
-        let parts: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(s.part_size as usize).collect() };
+        let parts: Vec<&[u8]> = if data.is_empty() {
+            vec![&[][..]]
+        } else {
+            data.chunks(s.part_size as usize).collect()
+        };
         let stored: Parts = {
-            let r = self.call("list uploaded parts", || self.req(Method::GET, &format!("/v1/uploads/{}/parts", s.id)))?;
+            let r = self.call("list uploaded parts", || {
+                self.req(Method::GET, &format!("/v1/uploads/{}/parts", s.id))
+            })?;
             Self::json("list uploaded parts", r)?
         };
         let total = parts.len() as u64;
         for (i, bytes) in parts.iter().enumerate() {
             let no = i as u64 + 1;
             let sum = tree_hash(bytes);
-            let done = stored.items.iter().any(|p| p.part_no == no && p.state == "stored" && p.checksum.as_deref() == Some(&sum));
+            let done = stored.items.iter().any(|p| {
+                p.part_no == no && p.state == "stored" && p.checksum.as_deref() == Some(&sum)
+            });
             if !done {
                 self.call("upload a part", || {
                     self.req(Method::PUT, &format!("/v1/uploads/{}/parts/{no}", s.id))
@@ -309,7 +373,8 @@ impl Teldrive {
         }
         let key = idempotency_key();
         match self.call("finish an upload", || {
-            self.req(Method::POST, &format!("/v1/uploads/{}/complete", s.id)).header("Idempotency-Key", &key)
+            self.req(Method::POST, &format!("/v1/uploads/{}/complete", s.id))
+                .header("Idempotency-Key", &key)
         }) {
             Ok(r) => Ok(Self::json::<Entry>("finish an upload", r)?.id),
             // Finished before (the reply was lost): the name is taken by our own file.
@@ -350,12 +415,17 @@ impl Teldrive {
                 Err(e) => last = Some(e.to_string()),
             }
         }
-        Err(Error::Network(format!("download of {id}: {}", last.unwrap_or_default())))
+        Err(Error::Network(format!(
+            "download of {id}: {}",
+            last.unwrap_or_default()
+        )))
     }
 
     /// Move a file to teldrive's trash.
     pub fn trash(&self, id: &str) -> Result<()> {
-        match self.call("move to trash", || self.req(Method::DELETE, &format!("/v1/files/{id}"))) {
+        match self.call("move to trash", || {
+            self.req(Method::DELETE, &format!("/v1/files/{id}"))
+        }) {
             Ok(_) => Ok(()),
             Err(e) if e.status() == Some(404) => Ok(()),
             Err(e) => Err(e),

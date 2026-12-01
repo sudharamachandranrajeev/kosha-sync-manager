@@ -26,7 +26,12 @@ pub enum Error {
     #[error("Your Brahma password was reset. Enter your recovery key to unlock this device.")]
     RecoveryKeyNeeded,
     #[error("storage server: {what} failed ({status} {code}: {message})")]
-    Remote { what: String, status: u16, code: String, message: String },
+    Remote {
+        what: String,
+        status: u16,
+        code: String,
+        message: String,
+    },
     #[error("storage server: {0}")]
     Network(String),
     /// Bytes that do not match their hash, or an index that points nowhere.
@@ -68,7 +73,9 @@ pub fn default_home() -> PathBuf {
     if let Some(p) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
         return PathBuf::from(p).join("kosha");
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".local/share/kosha")
 }
 
@@ -83,7 +90,10 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub(crate) fn random_id() -> String {

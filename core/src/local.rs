@@ -43,9 +43,17 @@ impl Local {
     pub fn baseline(&self, root: &str, path: &str) -> Result<Option<Baseline>> {
         Ok(self
             .conn
-            .query_row("SELECT size, mtime_ns, hash FROM baseline WHERE root = ? AND path = ?", params![root, path], |r| {
-                Ok(Baseline { size: r.get::<_, i64>(0)? as u64, mtime_ns: r.get(1)?, hash: r.get(2)? })
-            })
+            .query_row(
+                "SELECT size, mtime_ns, hash FROM baseline WHERE root = ? AND path = ?",
+                params![root, path],
+                |r| {
+                    Ok(Baseline {
+                        size: r.get::<_, i64>(0)? as u64,
+                        mtime_ns: r.get(1)?,
+                        hash: r.get(2)?,
+                    })
+                },
+            )
             .optional()?)
     }
 
@@ -67,7 +75,10 @@ impl Local {
     pub fn forget_baselines(&mut self, root: &str, paths: &[String]) -> Result<()> {
         let tx = self.conn.transaction()?;
         for p in paths {
-            tx.execute("DELETE FROM baseline WHERE root = ? AND path = ?", params![root, p])?;
+            tx.execute(
+                "DELETE FROM baseline WHERE root = ? AND path = ?",
+                params![root, p],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -76,16 +87,26 @@ impl Local {
     pub fn chunk(&self, id: &str) -> Result<Option<ChunkRef>> {
         Ok(self
             .conn
-            .query_row("SELECT pack, off, len FROM chunks WHERE id = ?", [id], |r| {
-                Ok(ChunkRef(id.to_string(), r.get(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u32))
-            })
+            .query_row(
+                "SELECT pack, off, len FROM chunks WHERE id = ?",
+                [id],
+                |r| {
+                    Ok(ChunkRef(
+                        id.to_string(),
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? as u64,
+                        r.get::<_, i64>(2)? as u32,
+                    ))
+                },
+            )
             .optional()?)
     }
 
     pub fn add_chunks<'a>(&mut self, refs: impl IntoIterator<Item = &'a ChunkRef>) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut st = tx.prepare("INSERT OR IGNORE INTO chunks (id, pack, off, len) VALUES (?, ?, ?, ?)")?;
+            let mut st = tx
+                .prepare("INSERT OR IGNORE INTO chunks (id, pack, off, len) VALUES (?, ?, ?, ?)")?;
             for r in refs {
                 st.execute(params![r.id(), r.pack(), r.offset() as i64, r.len() as i64])?;
             }
@@ -98,11 +119,14 @@ impl Local {
     pub fn retain_packs(&mut self, known: &dyn Fn(&str) -> bool) -> Result<usize> {
         let packs: Vec<String> = {
             let mut st = self.conn.prepare("SELECT DISTINCT pack FROM chunks")?;
-            st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?
+            st.query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?
         };
         let mut gone = 0;
         for p in packs.iter().filter(|p| !known(p)) {
-            gone += self.conn.execute("DELETE FROM chunks WHERE pack = ?", [p])?;
+            gone += self
+                .conn
+                .execute("DELETE FROM chunks WHERE pack = ?", [p])?;
         }
         Ok(gone)
     }

@@ -158,6 +158,7 @@ The end-to-end tests need podman or docker, Node 24+ and the Brahma sync server:
 ```sh
 eval "$(scripts/test-teldrive.sh up | sed 's/^/export /')"   # a throwaway teldrive on this computer
 cargo test -p kosha-core --test round_trip -- --ignored --nocapture
+cargo build --release && cargo test --release -p kosha-core --test kill_resume -- --ignored --nocapture
 scripts/test-teldrive.sh down
 ```
 

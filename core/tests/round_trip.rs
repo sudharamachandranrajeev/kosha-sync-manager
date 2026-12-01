@@ -37,15 +37,27 @@ impl Drop for Server {
 fn server_script() -> Option<PathBuf> {
     let p = std::env::var_os("BRAHMA_SERVER_TS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../brahma/server/src/home.ts"));
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../brahma/server/src/home.ts")
+        });
     let v = Command::new("node").arg("--version").output().ok()?;
-    let major: u32 = String::from_utf8_lossy(&v.stdout).trim().trim_start_matches('v').split('.').next()?.parse().ok()?;
+    let major: u32 = String::from_utf8_lossy(&v.stdout)
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
     (major >= 24 && p.exists()).then_some(p)
 }
 
 fn start_server(script: &Path) -> Server {
     let dir = tempfile::tempdir().unwrap();
-    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
     let ok = Command::new("node")
         .args([script.to_str().unwrap(), "init", &port.to_string()])
         .env("BRAHMA_SERVER_HOME", dir.path())
@@ -71,7 +83,11 @@ fn start_server(script: &Path) -> Server {
         .join("\n");
     let text = text + "\nRATE_LIMIT_SCALE=1000";
     std::fs::write(&env_file, text.clone() + "\n").unwrap();
-    let setup = text.lines().find_map(|l| l.strip_prefix("SETUP_CODE=")).unwrap_or("").to_string();
+    let setup = text
+        .lines()
+        .find_map(|l| l.strip_prefix("SETUP_CODE="))
+        .unwrap_or("")
+        .to_string();
     let mut child = Command::new("node")
         .args([script.to_str().unwrap(), "serve"])
         .env("BRAHMA_SERVER_HOME", dir.path())
@@ -85,10 +101,18 @@ fn start_server(script: &Path) -> Server {
     while !line.contains("listening") {
         line.clear();
         assert!(out.read_line(&mut line).unwrap() > 0, "the server stopped");
-        assert!(started.elapsed() < Duration::from_secs(20), "the server did not start");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the server did not start"
+        );
     }
     std::thread::spawn(move || for _ in out.lines() {});
-    Server { child, url: format!("http://127.0.0.1:{port}"), setup, _dir: dir }
+    Server {
+        child,
+        url: format!("http://127.0.0.1:{port}"),
+        setup,
+        _dir: dir,
+    }
 }
 
 fn device(home: &Path) -> Kosha {
@@ -118,14 +142,25 @@ fn write(root: &Path, rel: &str, bytes: &[u8]) {
 /// Every file under `root`: path -> (contents hash, mtime, exec bit).
 fn snapshot(root: &Path) -> BTreeMap<String, (String, std::time::SystemTime, bool)> {
     let mut out = BTreeMap::new();
-    for e in walkdir::WalkDir::new(root).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
-        let rel = e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+    for e in walkdir::WalkDir::new(root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        let rel = e
+            .path()
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
         let m = e.metadata().unwrap();
         #[cfg(unix)]
         let exec = std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o100 != 0;
         #[cfg(not(unix))]
         let exec = false;
-        let h = blake3::hash(&std::fs::read(e.path()).unwrap()).to_hex().to_string();
+        let h = blake3::hash(&std::fs::read(e.path()).unwrap())
+            .to_hex()
+            .to_string();
         out.insert(rel, (h, m.modified().unwrap(), exec));
     }
     out
@@ -138,8 +173,13 @@ fn quiet() -> impl FnMut(&Event) -> bool {
 #[test]
 #[ignore]
 fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
-    let (Ok(td_url), Ok(td_key)) = (std::env::var("KOSHA_TEST_TELDRIVE_URL"), std::env::var("KOSHA_TEST_TELDRIVE_KEY")) else {
-        panic!("start the test teldrive first: eval \"$(scripts/test-teldrive.sh up | sed 's/^/export /')\"");
+    let (Ok(td_url), Ok(td_key)) = (
+        std::env::var("KOSHA_TEST_TELDRIVE_URL"),
+        std::env::var("KOSHA_TEST_TELDRIVE_KEY"),
+    ) else {
+        panic!(
+            "start the test teldrive first: eval \"$(scripts/test-teldrive.sh up | sed 's/^/export /')\""
+        );
     };
     let Some(script) = server_script() else {
         panic!("Node 24+ or brahma's server not found (set BRAHMA_SERVER_TS)");
@@ -154,8 +194,21 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
     let (da, db) = (tmp.path().join("tree-a"), tmp.path().join("tree-b"));
     let a = device(&ha);
     let b = device(&hb);
-    a.hub.sign_up(&server.url, "person@example.com", "correct horse battery staple", &server.setup).unwrap();
-    b.hub.sign_in(&server.url, "person@example.com", "correct horse battery staple").unwrap();
+    a.hub
+        .sign_up(
+            &server.url,
+            "person@example.com",
+            "correct horse battery staple",
+            &server.setup,
+        )
+        .unwrap();
+    b.hub
+        .sign_in(
+            &server.url,
+            "person@example.com",
+            "correct horse battery staple",
+        )
+        .unwrap();
     // One device saves the storage server; the other learns it through Brahma.
     a.connect(&td_url, &td_key).unwrap();
     let root = format!("t{}", std::process::id());
@@ -164,29 +217,45 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
     // (more than 8 chunks, so its chunk list goes in a manifest).
     write(&da, "notes/a.txt", b"first version of a");
     write(&da, "notes/empty", b"");
-    write(&da, "code/src/main.rs", &b"fn main() { println!(\"hi\"); }\n".repeat(2000));
+    write(
+        &da,
+        "code/src/main.rs",
+        &b"fn main() { println!(\"hi\"); }\n".repeat(2000),
+    );
     write(&da, "code/run.sh", b"#!/bin/sh\necho ok\n");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(da.join("code/run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            da.join("code/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
     }
     let big = noise(40 << 20, 7);
     write(&da, "media/big.bin", &big);
     write(&da, "media/big-copy.bin", &big);
     write(&da, "deep/a/b/c/d/e.txt", "unicode: नमस्ते".as_bytes());
 
-    let r = a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
+    let r = a
+        .push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
     assert_eq!(r.new, 7, "{r:?}");
     assert!(r.bytes_sent < (45 << 20), "the copy is stored once: {r:?}");
 
     let p = b.pull(&root, &db, &mut quiet()).unwrap();
     assert_eq!(p.pulled, 7, "{p:?}");
     assert!(p.failed.is_empty() && p.conflicts.is_empty(), "{p:?}");
-    assert_eq!(snapshot(&da), snapshot(&db), "B has A's tree, byte for byte, times and exec bits too");
+    assert_eq!(
+        snapshot(&da),
+        snapshot(&db),
+        "B has A's tree, byte for byte, times and exec bits too"
+    );
 
     // Nothing changed: nothing sent, nothing fetched.
-    let r = a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
+    let r = a
+        .push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
     assert_eq!((r.new, r.changed, r.packs), (0, 0, 0), "{r:?}");
     let p = b.pull(&root, &db, &mut quiet()).unwrap();
     assert_eq!((p.pulled, p.same), (0, 7), "{p:?}");
@@ -194,11 +263,16 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
     // An edit on A reaches B, which had not touched the file.
     std::thread::sleep(Duration::from_millis(20));
     write(&da, "notes/a.txt", b"second version of a");
-    let r = a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
+    let r = a
+        .push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
     assert_eq!((r.changed, r.packs), (1, 1), "{r:?}");
     let p = b.pull(&root, &db, &mut quiet()).unwrap();
     assert_eq!(p.pulled, 1, "{p:?}");
-    assert_eq!(std::fs::read(db.join("notes/a.txt")).unwrap(), b"second version of a");
+    assert_eq!(
+        std::fs::read(db.join("notes/a.txt")).unwrap(),
+        b"second version of a"
+    );
 
     // Both edit the same file: B keeps its own and gets A's beside it.
     std::thread::sleep(Duration::from_millis(20));
@@ -206,10 +280,14 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
     // Kernel file times tick coarsely; same size and same time would read as "unchanged".
     std::thread::sleep(Duration::from_millis(20));
     write(&db, "notes/a.txt", b"third, from B");
-    a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
+    a.push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
     let p = b.pull(&root, &db, &mut quiet()).unwrap();
     assert_eq!(p.conflicts.len(), 1, "{p:?}");
-    assert_eq!(std::fs::read(db.join("notes/a.txt")).unwrap(), b"third, from B");
+    assert_eq!(
+        std::fs::read(db.join("notes/a.txt")).unwrap(),
+        b"third, from B"
+    );
     let copies: Vec<_> = std::fs::read_dir(db.join("notes"))
         .unwrap()
         .filter_map(|e| e.ok())
@@ -220,7 +298,9 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
 
     // A deletion is recorded (and kept on B for now).
     std::fs::remove_file(da.join("deep/a/b/c/d/e.txt")).unwrap();
-    let r = a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
+    let r = a
+        .push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
     assert_eq!(r.deleted, 1, "{r:?}");
     let p = b.pull(&root, &db, &mut quiet()).unwrap();
     assert_eq!(p.deleted_elsewhere, 1, "{p:?}");
@@ -229,10 +309,17 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
     let gone = tmp.path().join("tree-empty");
     std::fs::create_dir_all(&gone).unwrap();
     for i in 0..30 {
-        write(&da, &format!("many/{i}.txt"), format!("file {i}").as_bytes());
+        write(
+            &da,
+            &format!("many/{i}.txt"),
+            format!("file {i}").as_bytes(),
+        );
     }
-    a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
-    let r = a.push(&root, &gone, PushOptions::default(), &mut quiet()).unwrap();
+    a.push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
+    let r = a
+        .push(&root, &gone, PushOptions::default(), &mut quiet())
+        .unwrap();
     assert!(r.held_deletes > 20 && r.deleted == 0, "{r:?}");
 
     // A push killed in the middle of a pack resumes it on the next run.
@@ -251,11 +338,24 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
     };
     let killed = a.push(&root, &da, PushOptions::default(), &mut stop);
     assert!(matches!(killed, Err(Error::Stopped)), "{killed:?}");
-    let spooled: Vec<_> = std::fs::read_dir(ha.join("spool")).unwrap().filter_map(|e| e.ok()).collect();
-    assert_eq!(spooled.len(), 2, "one pack and its session wait in the spool");
-    let r = a.push(&root, &da, PushOptions::default(), &mut quiet()).unwrap();
+    let spooled: Vec<_> = std::fs::read_dir(ha.join("spool"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .collect();
+    assert_eq!(
+        spooled.len(),
+        2,
+        "one pack and its session wait in the spool"
+    );
+    let r = a
+        .push(&root, &da, PushOptions::default(), &mut quiet())
+        .unwrap();
     assert!(r.new >= 1, "{r:?}");
-    assert_eq!(std::fs::read_dir(ha.join("spool")).unwrap().count(), 0, "spool emptied");
+    assert_eq!(
+        std::fs::read_dir(ha.join("spool")).unwrap().count(),
+        0,
+        "spool emptied"
+    );
     let p = b.pull(&root, &db, &mut quiet()).unwrap();
     assert!(p.failed.is_empty(), "{p:?}");
     assert_eq!(
@@ -265,8 +365,19 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
 
     // Everything stored checks out, shallow and deep.
     let v = b.verify(VerifyOptions::default(), &mut quiet()).unwrap();
-    assert!(v.packs_checked >= 4 && v.packs_bad.is_empty() && v.files_bad.is_empty(), "{v:?}");
-    let v = b.verify(VerifyOptions { deep: true, sample: None }, &mut quiet()).unwrap();
+    assert!(
+        v.packs_checked >= 4 && v.packs_bad.is_empty() && v.files_bad.is_empty(),
+        "{v:?}"
+    );
+    let v = b
+        .verify(
+            VerifyOptions {
+                deep: true,
+                sample: None,
+            },
+            &mut quiet(),
+        )
+        .unwrap();
     assert!(v.files_checked >= 37 && v.files_bad.is_empty(), "{v:?}");
 
     // Damage one stored part behind Kosha's back: both checks must notice.
@@ -283,7 +394,15 @@ fn two_devices_push_pull_edit_conflict_delete_resume_verify() {
         std::fs::write(&newest, bytes).unwrap();
         let v = b.verify(VerifyOptions::default(), &mut quiet()).unwrap();
         assert_eq!(v.packs_bad.len(), 1, "{v:?}");
-        let v = b.verify(VerifyOptions { deep: true, sample: Some(0) }, &mut quiet()).unwrap();
+        let v = b
+            .verify(
+                VerifyOptions {
+                    deep: true,
+                    sample: Some(0),
+                },
+                &mut quiet(),
+            )
+            .unwrap();
         assert!(!v.files_bad.is_empty(), "{v:?}");
     }
     drop(server);

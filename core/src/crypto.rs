@@ -51,7 +51,8 @@ impl Keys {
 
     pub fn seal(&self, id: &str, plain: &[u8]) -> Result<Vec<u8>> {
         let mut body = Vec::with_capacity(plain.len() + 1);
-        let packed = zstd::bulk::compress(plain, 3).map_err(|e| Error::Message(format!("compress: {e}")))?;
+        let packed =
+            zstd::bulk::compress(plain, 3).map_err(|e| Error::Message(format!("compress: {e}")))?;
         // Keep the compressed form only when it saves at least a sixteenth.
         if packed.len() + plain.len() / 16 < plain.len() {
             body.push(1);
@@ -64,7 +65,13 @@ impl Keys {
         getrandom::fill(&mut nonce).map_err(|e| Error::Message(format!("random: {e}")))?;
         let ct = self
             .seal
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: &body, aad: id.as_bytes() })
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &body,
+                    aad: id.as_bytes(),
+                },
+            )
             .map_err(|_| Error::Message("encryption failed".into()))?;
         let mut out = Vec::with_capacity(1 + NONCE + ct.len());
         out.push(VERSION);
@@ -79,15 +86,28 @@ impl Keys {
         }
         let body = self
             .seal
-            .decrypt(XNonce::from_slice(&sealed[1..1 + NONCE]), Payload { msg: &sealed[1 + NONCE..], aad: id.as_bytes() })
-            .map_err(|_| Error::Integrity(format!("chunk {id} failed to decrypt (damaged, or another account's key)")))?;
+            .decrypt(
+                XNonce::from_slice(&sealed[1..1 + NONCE]),
+                Payload {
+                    msg: &sealed[1 + NONCE..],
+                    aad: id.as_bytes(),
+                },
+            )
+            .map_err(|_| {
+                Error::Integrity(format!(
+                    "chunk {id} failed to decrypt (damaged, or another account's key)"
+                ))
+            })?;
         let plain = match body[0] {
             0 => body[1..].to_vec(),
-            1 => zstd::stream::decode_all(&body[1..]).map_err(|e| Error::Integrity(format!("chunk {id}: {e}")))?,
+            1 => zstd::stream::decode_all(&body[1..])
+                .map_err(|e| Error::Integrity(format!("chunk {id}: {e}")))?,
             f => return Err(Error::Integrity(format!("chunk {id}: unknown flag {f}"))),
         };
         if self.chunk_id(&plain) != id {
-            return Err(Error::Integrity(format!("chunk {id} does not match its id")));
+            return Err(Error::Integrity(format!(
+                "chunk {id} does not match its id"
+            )));
         }
         Ok(plain)
     }
@@ -107,7 +127,9 @@ mod tests {
         assert!(sealed.len() < text.len(), "repetitive text compresses");
         assert_eq!(k.open(&id, &sealed).unwrap(), text);
 
-        let noise: Vec<u8> = (0..5000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        let noise: Vec<u8> = (0..5000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
         let nid = k.chunk_id(&noise);
         assert_eq!(k.open(&nid, &k.seal(&nid, &noise).unwrap()).unwrap(), noise);
 

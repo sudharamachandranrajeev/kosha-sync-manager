@@ -44,13 +44,22 @@ pub struct PackWriter {
 
 impl Default for PackWriter {
     fn default() -> Self {
-        PackWriter { id: crate::random_id(), buf: Vec::new(), refs: Vec::new() }
+        PackWriter {
+            id: crate::random_id(),
+            buf: Vec::new(),
+            refs: Vec::new(),
+        }
     }
 }
 
 impl PackWriter {
     pub fn add(&mut self, chunk_id: &str, sealed: &[u8]) -> ChunkRef {
-        let r = ChunkRef(chunk_id.to_string(), self.id.clone(), self.buf.len() as u64, sealed.len() as u32);
+        let r = ChunkRef(
+            chunk_id.to_string(),
+            self.id.clone(),
+            self.buf.len() as u64,
+            sealed.len() as u32,
+        );
         self.buf.extend_from_slice(sealed);
         self.refs.push(r.clone());
         r
