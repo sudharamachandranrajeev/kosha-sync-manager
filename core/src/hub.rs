@@ -1,0 +1,361 @@
+//! The Brahma link: Kosha's index lives in the person's Brahma account as end-to-end encrypted
+//! rows on their own Brahma sync server. The server only ever sees ciphertext.
+//!
+//! Tables:
+//! - `kosha_files`: one row per file, keyed by a keyed hash of its folder name and path. It
+//!   holds the file's size, time, BLAKE3 and where its chunks are (or its sealed manifest).
+//!   A deleted file keeps its row, marked `deleted`, so it can be restored.
+//! - `kosha_packs`: one row per pack: its teldrive file id, size and BLAKE3.
+//! - `kosha_settings`: the storage server's address and API key, so a new device signed in to
+//!   Brahma never has to see a Telegram code.
+//!
+//! The CLI and the app share one `brahma.db`. Every operation takes a file lock and opens the
+//! store afresh (the same pattern as Setu).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use brahma_sync::{Account, SecretStore, SyncError, SyncStore, Tables};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use zeroize::Zeroizing;
+
+use crate::pack::ChunkRef;
+use crate::{Error, Result};
+
+pub const FILES: &str = "kosha_files";
+pub const PACKS: &str = "kosha_packs";
+pub const SETTINGS: &str = "kosha_settings";
+const STORAGE_ROW: &str = "storage";
+/// Prefix of Kosha's secrets in the keyring.
+const APP: &str = "kosha";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRow {
+    /// The synced folder's name, the same on every device.
+    pub root: String,
+    /// Path inside the folder, `/`-separated.
+    pub path: String,
+    pub size: u64,
+    pub mtime_ns: i64,
+    #[serde(default)]
+    pub exec: bool,
+    /// BLAKE3 of the plain contents.
+    pub hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<ChunkRef>,
+    /// For files of many chunks: a sealed chunk holding the chunk list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ChunkRef>,
+    /// Brahma device id of the device that wrote this version.
+    pub device: String,
+    pub updated: u64,
+    /// When it was deleted (seconds since 1970), for the trash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackRow {
+    /// teldrive's file id.
+    pub remote: String,
+    pub size: u64,
+    pub hash: String,
+    pub device: String,
+    pub created: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Storage {
+    pub url: String,
+    pub api_key: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AccountInfo {
+    pub server: String,
+    pub email: String,
+}
+
+/// The OS keyring: Secret Service on Linux, Credential Manager on Windows.
+pub struct Keyring;
+
+#[cfg(any(target_os = "linux", windows))]
+fn keyring_ready() -> std::result::Result<(), SyncError> {
+    static INIT: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let store = zbus_secret_service_keyring_store::Store::new().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let store = windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+        keyring_core::set_default_store(store);
+        Ok(())
+    })
+    .clone()
+    .map_err(|e| SyncError::Message(format!("the system keyring is not available: {e}")))
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn entry(key: &str) -> std::result::Result<keyring_core::Entry, SyncError> {
+    keyring_core::Entry::new("Kosha", key).map_err(|e| SyncError::Message(format!("keyring: {e}")))
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl SecretStore for Keyring {
+    fn read(&self, key: &str) -> std::result::Result<Option<String>, SyncError> {
+        keyring_ready()?;
+        match entry(key)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(e) => Err(SyncError::Message(format!("keyring: {e}"))),
+        }
+    }
+    fn write(&self, key: &str, value: &str) -> std::result::Result<(), SyncError> {
+        keyring_ready()?;
+        entry(key)?.set_password(value).map_err(|e| SyncError::Message(format!("keyring: {e}")))
+    }
+    fn delete(&self, key: &str) -> std::result::Result<(), SyncError> {
+        keyring_ready()?;
+        match entry(key)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(e) => Err(SyncError::Message(format!("keyring: {e}"))),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+impl SecretStore for Keyring {
+    fn read(&self, _: &str) -> std::result::Result<Option<String>, SyncError> {
+        Err(SyncError::Message("no supported keyring on this system".into()))
+    }
+    fn write(&self, _: &str, _: &str) -> std::result::Result<(), SyncError> {
+        Err(SyncError::Message("no supported keyring on this system".into()))
+    }
+    fn delete(&self, _: &str) -> std::result::Result<(), SyncError> {
+        Ok(())
+    }
+}
+
+fn err(e: SyncError) -> Error {
+    match e {
+        SyncError::RecoveryKeyNeeded => Error::RecoveryKeyNeeded,
+        e => Error::Hub(e.to_string()),
+    }
+}
+
+/// Any secret store: the keyring in the app, memory in tests.
+pub struct Secrets(Box<dyn SecretStore + Send>);
+
+impl SecretStore for Secrets {
+    fn read(&self, key: &str) -> std::result::Result<Option<String>, SyncError> {
+        self.0.read(key)
+    }
+    fn write(&self, key: &str, value: &str) -> std::result::Result<(), SyncError> {
+        self.0.write(key, value)
+    }
+    fn delete(&self, key: &str) -> std::result::Result<(), SyncError> {
+        self.0.delete(key)
+    }
+}
+
+pub struct Hub {
+    dir: PathBuf,
+    account: Mutex<Account<Secrets>>,
+}
+
+fn platform() -> &'static str {
+    if cfg!(target_os = "android") {
+        "android"
+    } else if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn with_store<T>(dir: &Path, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Result<T> {
+    std::fs::create_dir_all(dir)?;
+    let lock = File::options().create(true).truncate(false).write(true).open(dir.join("brahma.lock"))?;
+    lock.lock()?;
+    let conn = rusqlite::Connection::open(dir.join("brahma.db"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let mut store = SyncStore::open(conn, Tables::new(&[], &[FILES, PACKS, SETTINGS])).map_err(err)?;
+    let out = f(&mut store);
+    drop(store);
+    drop(lock);
+    out
+}
+
+fn data<T: for<'de> Deserialize<'de>>(store: &SyncStore, table: &str, id: &str) -> Result<Option<T>> {
+    match store.get(table, id).map_err(err)?.filter(|r| !r.deleted) {
+        Some(r) => Ok(Some(serde_json::from_str(r.text("data")).map_err(|e| Error::Hub(format!("{table}/{id}: {e}")))?)),
+        None => Ok(None),
+    }
+}
+
+fn put<T: Serialize>(store: &mut SyncStore, table: &str, id: &str, value: &T) -> Result<()> {
+    let mut values = Map::new();
+    values.insert("data".into(), Value::String(serde_json::to_string(value).map_err(|e| Error::Hub(e.to_string()))?));
+    store.put(table, id, values).map_err(err)
+}
+
+fn all<T: for<'de> Deserialize<'de>>(store: &SyncStore, table: &str) -> Result<HashMap<String, T>> {
+    let mut out = HashMap::new();
+    for r in store.rows(table).map_err(err)? {
+        // A row this version cannot read is skipped, not fatal (a newer device may add fields).
+        if let Ok(v) = serde_json::from_str(r.text("data")) {
+            out.insert(r.id, v);
+        }
+    }
+    Ok(out)
+}
+
+impl Hub {
+    /// The link for this device, its store in `dir`, its secrets in the system keyring.
+    pub fn open(dir: &Path) -> Hub {
+        Hub::with_secrets(dir, Keyring)
+    }
+
+    pub fn with_secrets(dir: &Path, secrets: impl SecretStore + Send + 'static) -> Hub {
+        Hub { dir: dir.to_path_buf(), account: Mutex::new(Account::new(Secrets(Box::new(secrets)), APP, platform())) }
+    }
+
+    fn with_store<T>(&self, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Result<T> {
+        with_store(&self.dir, f)
+    }
+
+    fn acct(&self) -> std::sync::MutexGuard<'_, Account<Secrets>> {
+        self.account.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.acct().signed_in().unwrap_or(false)
+    }
+
+    pub fn account(&self) -> Option<AccountInfo> {
+        let s = self.acct().session().ok().flatten()?;
+        self.signed_in().then_some(AccountInfo { server: s.server, email: s.email })
+    }
+
+    pub fn device_id(&self) -> Result<String> {
+        self.with_store(|s| Ok(s.device_id().to_string()))
+    }
+
+    /// Sign in to the Brahma account the other Brahma apps use.
+    pub fn sign_in(&self, server: &str, email: &str, password: &str) -> Result<()> {
+        let device = self.device_id()?;
+        self.acct().sign_in(server.trim(), email, password, &device).map_err(err)
+    }
+
+    pub fn unlock_with_recovery_key(&self, key: &str) -> Result<()> {
+        let device = self.device_id()?;
+        self.acct().unlock_with_recovery_key(key, &device).map_err(err)
+    }
+
+    /// For tests: make the account (people normally make it in a Brahma app).
+    pub fn sign_up(&self, server: &str, email: &str, password: &str, invite: &str) -> Result<String> {
+        let device = self.device_id()?;
+        self.acct().sign_up(server, email, password, invite, &device).map_err(err)
+    }
+
+    /// Forget the account on this device; the rows stay on the server and other devices.
+    pub fn sign_out(&self) -> Result<()> {
+        self.acct().sign_out().map_err(err)?;
+        self.with_store(|s| s.reset().map_err(err))
+    }
+
+    /// The account's data key, from which every Kosha key is derived.
+    pub fn data_key(&self) -> Result<Zeroizing<[u8; 32]>> {
+        self.acct().data_key().map_err(err)?.ok_or_else(|| Error::Hub("not signed in to Brahma".into()))
+    }
+
+    /// Send what changed here and fetch what changed elsewhere. Returns how many rows came in.
+    pub fn sync(&self) -> Result<usize> {
+        let mut account = self.acct();
+        with_store(&self.dir, |store| {
+            let Some(mut engine) = account.engine(store).map_err(err)? else {
+                return Err(Error::Hub("not signed in to Brahma".into()));
+            };
+            Ok(engine.run().map_err(err)?.pulled)
+        })
+    }
+
+    pub fn pending(&self) -> Result<i64> {
+        self.with_store(|s| s.pending().map_err(err))
+    }
+
+    pub fn storage(&self) -> Result<Option<Storage>> {
+        self.with_store(|s| data(s, SETTINGS, STORAGE_ROW))
+    }
+
+    pub fn set_storage(&self, v: &Storage) -> Result<()> {
+        self.with_store(|s| put(s, SETTINGS, STORAGE_ROW, v))
+    }
+
+    pub fn packs(&self) -> Result<HashMap<String, PackRow>> {
+        self.with_store(|s| all(s, PACKS))
+    }
+
+    pub fn has_pack(&self, id: &str) -> Result<bool> {
+        self.with_store(|s| Ok(data::<PackRow>(s, PACKS, id)?.is_some()))
+    }
+
+    /// Every file row, keyed by row id (deleted ones included, marked).
+    pub fn files(&self) -> Result<HashMap<String, FileRow>> {
+        self.with_store(|s| all(s, FILES))
+    }
+
+    /// Write a pack row and then the file rows that need it, in one go.
+    pub fn record(&self, pack: Option<(&str, &PackRow)>, files: &[(String, FileRow)]) -> Result<()> {
+        self.with_store(|s| {
+            if let Some((id, row)) = pack {
+                put(s, PACKS, id, row)?;
+            }
+            for (id, row) in files {
+                put(s, FILES, id, row)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brahma_sync::MemorySecretStore;
+
+    #[test]
+    fn rows_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::with_secrets(dir.path(), MemorySecretStore::default());
+        assert!(!hub.signed_in());
+        let p = PackRow { remote: "r".into(), size: 3, hash: "h".into(), device: "d".into(), created: 1 };
+        let f = FileRow {
+            root: "work".into(),
+            path: "a.txt".into(),
+            size: 3,
+            mtime_ns: 5,
+            exec: false,
+            hash: "x".into(),
+            chunks: vec![ChunkRef("c".into(), "p1".into(), 0, 3)],
+            manifest: None,
+            device: "d".into(),
+            updated: 1,
+            deleted: None,
+        };
+        hub.record(Some(("p1", &p)), &[("f1".into(), f.clone())]).unwrap();
+        assert_eq!(hub.packs().unwrap()["p1"], p);
+        assert_eq!(hub.files().unwrap()["f1"], f);
+        assert!(hub.has_pack("p1").unwrap());
+        assert_eq!(hub.pending().unwrap(), 2);
+        let row = serde_json::to_string(&f).unwrap();
+        assert!(row.len() < 400, "a small file's row stays small: {row}");
+    }
+}

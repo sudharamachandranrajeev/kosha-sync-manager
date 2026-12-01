@@ -1,0 +1,6 @@
+/target
+/.cargo/local*
+/.test-env
+app/src-tauri/gen
+app/node_modules
+app/dist

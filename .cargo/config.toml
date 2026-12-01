@@ -1,0 +1,4 @@
+# Build outside the repository folder (keeps the synced tree small, and test programs land
+# where this computer's firewall lets them reach loopback test servers).
+[build]
+target-dir = "../target"

@@ -1,0 +1,93 @@
+//! Kosha's engine.
+//!
+//! - File contents are cut into chunks (content-defined, so an edit only changes the chunks it
+//!   touches), compressed when that helps, and encrypted on this device.
+//! - Chunks are collected into packs of about 64 MB. A pack is one file in teldrive, which keeps
+//!   its bytes in Telegram. Packs are only ever added: never renamed, moved or overwritten.
+//! - The index (which file is made of which chunks, in which pack) is a set of end-to-end
+//!   encrypted rows in the person's Brahma account. Telegram never holds the index, and neither
+//!   teldrive nor Telegram ever sees a file name or a plain byte.
+
+pub mod crypto;
+pub mod engine;
+pub mod hub;
+pub mod local;
+pub mod pack;
+pub mod teldrive;
+
+use std::path::PathBuf;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("Brahma: {0}")]
+    Hub(String),
+    #[error("Your Brahma password was reset. Enter your recovery key to unlock this device.")]
+    RecoveryKeyNeeded,
+    #[error("storage server: {what} failed ({status} {code}: {message})")]
+    Remote { what: String, status: u16, code: String, message: String },
+    #[error("storage server: {0}")]
+    Network(String),
+    /// Bytes that do not match their hash, or an index that points nowhere.
+    #[error("integrity: {0}")]
+    Integrity(String),
+    #[error("local state: {0}")]
+    Local(#[from] rusqlite::Error),
+    #[error("stopped")]
+    Stopped,
+    #[error("{0}")]
+    Message(String),
+}
+
+impl Error {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Error::Remote { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Where Kosha keeps its state on this device: `KOSHA_HOME` if set, else the platform's
+/// per-user data folder.
+pub fn default_home() -> PathBuf {
+    if let Some(p) = std::env::var_os("KOSHA_HOME") {
+        return PathBuf::from(p);
+    }
+    #[cfg(windows)]
+    if let Some(p) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(p).join("Kosha");
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(p) = std::env::var_os("HOME") {
+        return PathBuf::from(p).join("Library/Application Support/Kosha");
+    }
+    if let Some(p) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p).join("kosha");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    home.join(".local/share/kosha")
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 15) as usize] as char);
+    }
+    s
+}
+
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub(crate) fn random_id() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("the system random source works");
+    hex(&b)
+}
