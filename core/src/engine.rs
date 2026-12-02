@@ -74,6 +74,8 @@ pub struct SyncReport {
     /// Received files that were copied from a file already here (a move elsewhere) instead of
     /// being fetched.
     pub copied_here: u64,
+    /// Files sent again from this device's intact copy because a pack they used is damaged.
+    pub repaired: u64,
     pub failed: Vec<String>,
     pub skipped: Vec<String>,
     /// What this sync did, file by file (also kept in this device's activity log).
@@ -428,6 +430,7 @@ impl Kosha {
                 device: device.clone(),
                 created: now_secs(),
                 dropped: None,
+                bad: None,
             };
             self.hub.record(Some((id, &row)), &[])?;
             local.add_chunks(&meta.refs)?;
@@ -501,8 +504,12 @@ impl Kosha {
         let mut report = SyncReport::default();
         report.packs += self.finish_spool(&td, &packs_folder, &mut local, progress)?;
         let packs = self.hub.packs()?;
-        // Chunks in packs a clean-up has marked for removal are not reused.
-        local.retain_packs(&|p| packs.get(p).is_some_and(|r| r.dropped.is_none()))?;
+        // Chunks in packs a clean-up has marked for removal, or found damaged, are not reused.
+        local.retain_packs(&|p| {
+            packs
+                .get(p)
+                .is_some_and(|r| r.dropped.is_none() && r.bad.is_none())
+        })?;
         purge_trash(&dir);
 
         let index: HashMap<String, (String, FileRow)> = self
@@ -635,6 +642,10 @@ impl Kosha {
                 report.same += 1;
             }
         }
+        // Files that use a damaged pack are sent again from this device's copy, when that copy
+        // is the one in the index (unchanged since the last sync).
+        let repair = self.to_repair(&keys, &td, &packs, folder, &index, &disk, &bases, &send);
+        send.extend(repair.iter().cloned());
         local.set_baselines(root, &rebase)?;
         local.forget_baselines(root, &forget)?;
 
@@ -672,6 +683,7 @@ impl Kosha {
         let now = now_secs();
         let replaced: Vec<VersionRow> = send
             .iter()
+            .filter(|p| !repair.contains(*p))
             .chain(delete_there.iter())
             .filter_map(|p| index.get(p))
             .filter(|(_, r)| r.deleted.is_none() || r.deleted.is_some_and(|t| now < t + RETENTION))
@@ -707,6 +719,7 @@ impl Kosha {
                 index.get(rel).is_some_and(|(_, r)| r.exec)
             };
             match p.add_file(&dir.join(rel), rel, d.size, d.mtime, exec, progress) {
+                Ok(true) if repair.contains(rel) => p.report.repaired += 1,
                 Ok(true) => {
                     if index.get(rel).is_some_and(|(_, r)| r.deleted.is_none()) {
                         p.report.sent_changed += 1
@@ -1013,17 +1026,109 @@ impl Kosha {
             let p = &packs[id];
             let ok = match td.read_all(&p.remote, p.size) {
                 Ok(b) => blake3::hash(&b).to_hex().as_str() == p.hash,
+                // Not reaching the server says nothing about the pack.
+                Err(e) if e.is_offline() => return Err(e),
                 Err(_) => false,
             };
             report.packs_checked += 1;
             if !ok {
                 report.packs_bad.push(id.clone());
+                if p.bad.is_none() {
+                    let row = PackRow {
+                        bad: Some(now_secs()),
+                        ..p.clone()
+                    };
+                    self.hub.record(Some((id, &row)), &[])?;
+                }
             }
             if !progress(&Event::PackChecked { pack: id, ok }) {
                 return Err(Error::Stopped);
             }
         }
+        if !report.packs_bad.is_empty() {
+            self.hub.sync()?;
+        }
         Ok(report)
+    }
+
+    /// Paths in `folder` whose live file uses a damaged pack and whose copy here is the one in
+    /// the index (unchanged since the last sync), so sending it again repairs the file.
+    #[allow(clippy::too_many_arguments)]
+    fn to_repair(
+        &self,
+        keys: &Keys,
+        td: &Teldrive,
+        packs: &HashMap<String, PackRow>,
+        folder: &FolderRow,
+        index: &HashMap<String, (String, FileRow)>,
+        disk: &HashMap<String, OnDisk>,
+        bases: &HashMap<String, Baseline>,
+        send: &[String],
+    ) -> HashSet<String> {
+        let bad: HashSet<&str> = packs
+            .iter()
+            .filter(|(_, p)| p.bad.is_some())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if bad.is_empty() {
+            return HashSet::new();
+        }
+        let sending: HashSet<&String> = send.iter().collect();
+        let mut fetch = Fetcher {
+            td,
+            packs,
+            need: HashMap::new(),
+            cache: VecDeque::new(),
+            fetched: 0,
+        };
+        let mut out = HashSet::new();
+        for (path, (_, r)) in index {
+            if r.deleted.is_some() || folder.mode_for(path) == Mode::Off || sending.contains(path) {
+                continue;
+            }
+            let (Some(d), Some(b)) = (disk.get(path), bases.get(path)) else {
+                continue;
+            };
+            if b.hash != r.hash || d.size != b.size || d.mtime != b.mtime_ns {
+                continue;
+            }
+            if uses_bad(keys, &mut fetch, r, &bad) {
+                out.insert(path.clone());
+            }
+        }
+        out
+    }
+
+    /// Live files that still use a pack found damaged, as `folder/path`. Empty, and cheap,
+    /// while no pack is marked damaged.
+    pub fn damaged_files(&self) -> Result<Vec<String>> {
+        let packs = self.hub.packs()?;
+        let bad: HashSet<&str> = packs
+            .iter()
+            .filter(|(_, p)| p.bad.is_some())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        if bad.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = self.keys()?;
+        let td = self.storage()?;
+        let mut fetch = Fetcher {
+            td: &td,
+            packs: &packs,
+            need: HashMap::new(),
+            cache: VecDeque::new(),
+            fetched: 0,
+        };
+        let mut out: Vec<String> = self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.deleted.is_none() && uses_bad(&keys, &mut fetch, r, &bad))
+            .map(|r| format!("{}/{}", r.root, r.path))
+            .collect();
+        out.sort();
+        Ok(out)
     }
 
     fn folder_id(&self, keys: &Keys, device: &str, root: &str) -> String {
@@ -1200,10 +1305,15 @@ impl Kosha {
             for c in r.chunks.iter().chain(r.manifest.iter()) {
                 used.insert(c.pack().to_string());
             }
-            if r.manifest.is_some() {
+            if let Some(m) = &r.manifest {
                 // A manifest that cannot be read stops the clean-up: nothing is removed blind.
-                for c in chunk_list(&keys, &mut fetch, r)? {
-                    used.insert(c.pack().to_string());
+                // The exception is a manifest in a pack known to be damaged: the chunks it
+                // listed cannot be found anyway, and waiting would block the clean-up for good.
+                match chunk_list(&keys, &mut fetch, r) {
+                    Ok(cs) => used.extend(cs.iter().map(|c| c.pack().to_string())),
+                    Err(Error::Integrity(_))
+                        if packs.get(m.pack()).is_some_and(|p| p.bad.is_some()) => {}
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -1232,7 +1342,7 @@ impl Kosha {
                     report.packs_dropped += 1;
                     report.bytes_freed += p.size;
                 }
-                (false, None) if expired(p.created) => {
+                (false, None) if expired(p.created) || p.bad.is_some() => {
                     self.hub.record(
                         Some((
                             id,
@@ -1302,6 +1412,20 @@ fn chunk_list(keys: &Keys, fetch: &mut Fetcher, row: &FileRow) -> Result<Vec<Chu
                 .map_err(|e| Error::Integrity(format!("manifest of {}: {e}", row.path)))
         }
         None => Ok(row.chunks.clone()),
+    }
+}
+
+/// Whether a file uses a damaged pack (a chunk list that does not read back counts as damaged).
+fn uses_bad(keys: &Keys, fetch: &mut Fetcher, r: &FileRow, bad: &HashSet<&str>) -> bool {
+    match &r.manifest {
+        Some(m) if bad.contains(m.pack()) => true,
+        Some(_) => match chunk_list(keys, fetch, r) {
+            Ok(cs) => cs.iter().any(|c| bad.contains(c.pack())),
+            Err(Error::Integrity(_)) => true,
+            // Not reached (offline): not known to be damaged.
+            Err(_) => false,
+        },
+        None => r.chunks.iter().any(|c| bad.contains(c.pack())),
     }
 }
 
@@ -1794,6 +1918,7 @@ impl Pusher<'_> {
             device: self.device.to_string(),
             created: now_secs(),
             dropped: None,
+            bad: None,
         };
         let rows: Vec<(String, FileRow)> = self
             .waiting

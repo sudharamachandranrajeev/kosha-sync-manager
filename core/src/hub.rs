@@ -81,6 +81,11 @@ pub struct PackRow {
     /// a file started using it in the meantime).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dropped: Option<u64>,
+    /// Set when a check read this pack back and it did not match its hash (seconds since 1970).
+    /// Devices stop reusing its chunks, and each sends again the files that use it from its own
+    /// intact copy; once nothing uses it, the clean-up removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bad: Option<u64>,
 }
 
 /// Which way changes go for a part of a folder, seen from one device.
@@ -534,6 +539,7 @@ mod tests {
             device: "d".into(),
             created: 1,
             dropped: None,
+            bad: None,
         };
         let f = FileRow {
             root: "work".into(),

@@ -123,6 +123,7 @@ fn summary(r: &SyncReport) -> Option<String> {
         }
     };
     add(r.sent_new, "new sent");
+    add(r.repaired, "damaged ones sent again");
     add(r.sent_changed, "changed sent");
     add(r.sent_deleted, "deletions sent");
     add(r.received, "received");
@@ -464,7 +465,7 @@ fn run(args: &[String]) -> Result<bool, Error> {
                 RunEvent::Paused(Some(why)) => println!("Waiting: {why}."),
                 RunEvent::Paused(None) => println!("Syncing again."),
                 RunEvent::Checked(r) if !r.packs_bad.is_empty() => println!(
-                    "Weekly check: {} DAMAGED packs: {:?}. Run `kosha verify --deep`.",
+                    "Weekly check: {} DAMAGED packs: {:?}. Devices with intact copies send the files again; `kosha verify --deep` lists what is still damaged.",
                     r.packs_bad.len(),
                     r.packs_bad
                 ),
@@ -562,6 +563,11 @@ fn run(args: &[String]) -> Result<bool, Error> {
             );
             list("Damaged or missing packs", &r.packs_bad);
             list("Files that cannot be rebuilt", &r.files_bad);
+            if !r.packs_bad.is_empty() {
+                println!(
+                    "Damaged packs are marked. Each device that has an intact copy of an affected file sends it again on its next sync."
+                );
+            }
             let ok = r.packs_bad.is_empty() && r.files_bad.is_empty();
             if ok {
                 println!("Everything checked is intact.");

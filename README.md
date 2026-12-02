@@ -37,7 +37,8 @@ storage costs nothing. Everything is encrypted on your device before it leaves.
   large packs, and files bigger than Telegram's 2 GB limit work too. A file that is saved twice
   is stored once.
 - ✅ **Checked, not trusted.** Every file is checked against its fingerprint when it comes down.
-  `kosha verify` reads back what is stored and tells you if anything is damaged.
+  `kosha verify` reads back what is stored and tells you if anything is damaged. A damaged
+  file is sent again from any device that still has an intact copy.
 - 🔁 **Both ways, or one way, per path.** Each folder syncs both ways, send only or receive
   only, and any part of it can have its own rule, or be left out.
 - 🗑️ **Nothing overwritten in place.** A file a sync replaces or deletes moves to the folder's

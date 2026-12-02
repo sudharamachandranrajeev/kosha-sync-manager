@@ -197,7 +197,11 @@ fn overview(s: &Shared) -> Overview {
         needs.push(Need {
             kind: "damaged",
             root: String::new(),
-            text: format!("{} of stored data could not be read back.", plural(live.damaged.len() as u64, "pack", "packs")),
+            text: format!(
+                "{} damaged in storage. Each device that has an intact copy sends it again when it syncs; open Kosha on a device that has {}.",
+                plural(live.damaged.len() as u64, "file is", "files are"),
+                if live.damaged.len() == 1 { "it" } else { "them" }
+            ),
         });
     }
     let (look, sentence) = if let Some(n) = needs.first() {
@@ -317,6 +321,9 @@ fn restart(app: &AppHandle, now: bool) {
 
 fn on_event(app: &AppHandle, e: RunEvent) {
     let s = app.state::<Shared>();
+    // Damage is read from the index (packs a check marked), so it outlasts a restart and clears
+    // once every affected file has been sent again.
+    let recount = matches!(e, RunEvent::Synced { .. } | RunEvent::Checked(_));
     {
         let mut live = s.live.lock().unwrap();
         match e {
@@ -345,9 +352,11 @@ fn on_event(app: &AppHandle, e: RunEvent) {
                 live.fail(root, error.to_string(), error.is_offline());
             }
             RunEvent::Paused(why) => live.paused = why.map(str::to_string),
-            RunEvent::Cleaned(_) => {}
-            RunEvent::Checked(r) => live.damaged = r.packs_bad.clone(),
+            RunEvent::Cleaned(_) | RunEvent::Checked(_) => {}
         }
+    }
+    if recount && let Ok(d) = s.kosha.damaged_files() {
+        s.live.lock().unwrap().damaged = d;
     }
     publish(app);
 }
@@ -802,7 +811,8 @@ struct CheckView {
 #[tauri::command]
 async fn check_now(app: AppHandle, s: St<'_>) -> Res<CheckView> {
     let r = s.kosha.verify(VerifyOptions { deep: false, sample: Some(16) }, &mut |_| true).map_err(msg)?;
-    s.live.lock().unwrap().damaged = r.packs_bad.clone();
+    let damaged = s.kosha.damaged_files().unwrap_or_default();
+    s.live.lock().unwrap().damaged = damaged;
     publish(&app);
     Ok(CheckView { packs_checked: r.packs_checked, packs_bad: r.packs_bad })
 }
