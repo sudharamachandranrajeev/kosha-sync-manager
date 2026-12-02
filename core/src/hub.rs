@@ -14,7 +14,7 @@
 //!   restored. Each holds a copy of the file row it replaced.
 //!
 //! The CLI and the app share one `brahma.db`. Every operation takes a file lock and opens the
-//! store afresh (the same pattern as Setu).
+//! store afresh.
 
 use std::collections::HashMap;
 use std::fs::File;
