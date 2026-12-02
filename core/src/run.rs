@@ -208,27 +208,9 @@ impl Kosha {
             // Did another device change something?
             if last_poll.is_none_or(|t| t.elapsed() >= opts.poll) {
                 last_poll = Some(Instant::now());
-                let r = self.hub.sync();
-                if r.is_ok() {
-                    self.reached_server();
-                    if let Err(e) = self.announce() {
-                        on(RunEvent::Failed {
-                            root: "",
-                            error: &e,
-                        });
-                    }
+                if self.poll(on).is_some_and(|n| n > 0) {
+                    dirty.insert(String::new());
                 }
-                match r {
-                    Ok(n) if n > 0 => dirty.insert(String::new()),
-                    Ok(_) => false,
-                    Err(e) => {
-                        on(RunEvent::Failed {
-                            root: "",
-                            error: &e,
-                        });
-                        false
-                    }
-                };
             }
             let full = dirty.contains("") || last_full.is_none_or(|t| t.elapsed() >= opts.rescan);
             if full {
@@ -241,23 +223,8 @@ impl Kosha {
                 if !full && !dirty.contains(&f.root) {
                     continue;
                 }
-                on(RunEvent::Syncing { root: &f.root });
-                match self.sync(f, SyncOptions::default(), &mut |_| {
-                    !stop.load(Ordering::Relaxed)
-                }) {
-                    Ok(r) => {
-                        // A sync talks to the server too.
-                        self.reached_server();
-                        on(RunEvent::Synced {
-                            root: &f.root,
-                            report: &r,
-                        })
-                    }
-                    Err(Error::Stopped) => break,
-                    Err(e) => on(RunEvent::Failed {
-                        root: &f.root,
-                        error: &e,
-                    }),
+                if !self.sync_folder(f, stop, on) {
+                    break;
                 }
             }
             dirty.clear();
@@ -296,6 +263,91 @@ impl Kosha {
             }
         }
         Ok(())
+    }
+
+    /// One full pass, for a phone's background job: ask the server what changed, sync every
+    /// folder that is not paused, run the clean-up and check when they are due, then return.
+    /// Waiting for Wi-Fi or a charger is the job scheduler's business, not this pass's; only a
+    /// pause set by hand is honoured here. Returns false if the server could not be reached, so
+    /// the job can be retried sooner.
+    pub fn sync_once(&self, stop: &AtomicBool, on: &mut dyn FnMut(RunEvent)) -> bool {
+        if self.paused_until().is_some() {
+            on(RunEvent::Paused(Some("paused")));
+            return true;
+        }
+        if self.poll(on).is_none() {
+            return false;
+        }
+        match self.my_folders() {
+            Ok(folders) => {
+                for f in folders.iter().filter(|f| !f.paused) {
+                    if stop.load(Ordering::Relaxed) || !self.sync_folder(f, stop, on) {
+                        return true;
+                    }
+                }
+            }
+            Err(e) => on(RunEvent::Failed {
+                root: "",
+                error: &e,
+            }),
+        }
+        self.jobs(on);
+        true
+    }
+
+    /// Ask the server what other devices changed. Returns how many rows came in, or `None` if
+    /// it could not be reached (reported as a failure).
+    fn poll(&self, on: &mut dyn FnMut(RunEvent)) -> Option<usize> {
+        match self.hub.sync() {
+            Ok(n) => {
+                self.reached_server();
+                if let Err(e) = self.announce() {
+                    on(RunEvent::Failed {
+                        root: "",
+                        error: &e,
+                    });
+                }
+                Some(n)
+            }
+            Err(e) => {
+                on(RunEvent::Failed {
+                    root: "",
+                    error: &e,
+                });
+                None
+            }
+        }
+    }
+
+    /// Sync one folder and report it. Returns false if `stop` interrupted it.
+    fn sync_folder(
+        &self,
+        f: &crate::hub::FolderRow,
+        stop: &AtomicBool,
+        on: &mut dyn FnMut(RunEvent),
+    ) -> bool {
+        on(RunEvent::Syncing { root: &f.root });
+        match self.sync(f, SyncOptions::default(), &mut |_| {
+            !stop.load(Ordering::Relaxed)
+        }) {
+            Ok(r) => {
+                // A sync talks to the server too.
+                self.reached_server();
+                on(RunEvent::Synced {
+                    root: &f.root,
+                    report: &r,
+                });
+                true
+            }
+            Err(Error::Stopped) => false,
+            Err(e) => {
+                on(RunEvent::Failed {
+                    root: &f.root,
+                    error: &e,
+                });
+                true
+            }
+        }
     }
 
     /// The daily clean-up and the weekly check, when they are due.

@@ -188,30 +188,48 @@ pub struct AccountInfo {
     pub email: String,
 }
 
-/// The OS keyring: Secret Service on Linux, Credential Manager on Windows.
+/// The OS keyring: Secret Service on Linux, Credential Manager on Windows, and on Android the
+/// app's preferences encrypted with a key in Android's Keystore.
 pub struct Keyring;
 
-#[cfg(any(target_os = "linux", windows))]
-fn keyring_ready() -> std::result::Result<(), SyncError> {
-    static INIT: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
-    INIT.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        let store = zbus_secret_service_keyring_store::Store::new().map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        let store = windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+#[cfg(any(target_os = "linux", windows, target_os = "android"))]
+static KEYRING: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+
+/// Android: use this store, made from the caller's own Android context. A background job that
+/// runs without the app's window calls this first, because the window is what normally sets up
+/// the context the default store needs. Does nothing if a store is already in use.
+#[cfg(target_os = "android")]
+pub fn use_android_keyring(store: std::sync::Arc<android_native_keyring_store::Store>) {
+    KEYRING.get_or_init(|| {
         keyring_core::set_default_store(store);
         Ok(())
-    })
-    .clone()
-    .map_err(|e| SyncError::Message(format!("the system keyring is not available: {e}")))
+    });
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "android"))]
+fn keyring_ready() -> std::result::Result<(), SyncError> {
+    KEYRING
+        .get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            let store =
+                zbus_secret_service_keyring_store::Store::new().map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            let store = windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+            #[cfg(target_os = "android")]
+            let store = android_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
+            keyring_core::set_default_store(store);
+            Ok(())
+        })
+        .clone()
+        .map_err(|e| SyncError::Message(format!("the system keyring is not available: {e}")))
+}
+
+#[cfg(any(target_os = "linux", windows, target_os = "android"))]
 fn entry(key: &str) -> std::result::Result<keyring_core::Entry, SyncError> {
     keyring_core::Entry::new("Kosha", key).map_err(|e| SyncError::Message(format!("keyring: {e}")))
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "android"))]
 impl SecretStore for Keyring {
     fn read(&self, key: &str) -> std::result::Result<Option<String>, SyncError> {
         keyring_ready()?;
@@ -236,7 +254,7 @@ impl SecretStore for Keyring {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", windows, target_os = "android")))]
 impl SecretStore for Keyring {
     fn read(&self, _: &str) -> std::result::Result<Option<String>, SyncError> {
         Err(SyncError::Message(

@@ -31,5 +31,9 @@ keyring-core = "1"
 windows-native-keyring-store = "1"
 windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Power"] }
 
+[target.'cfg(target_os = "android")'.dependencies]
+keyring-core = "1"
+android-native-keyring-store = "2"
+
 [dev-dependencies]
 tempfile.workspace = true

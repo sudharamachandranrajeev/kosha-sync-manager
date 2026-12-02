@@ -340,6 +340,30 @@ fn two_devices_sync_both_ways() {
         b"sent on request"
     );
 
+    // A phone's background job: one pass each, then return.
+    write(&da, "live/once.txt", b"one pass");
+    let stop = AtomicBool::new(false);
+    assert!(a.sync_once(&stop, &mut |_| {}));
+    let mut synced = 0;
+    assert!(b.sync_once(&stop, &mut |e| {
+        if let RunEvent::Synced { .. } = e {
+            synced += 1
+        }
+    }));
+    assert_eq!(synced, 1);
+    assert_eq!(
+        std::fs::read(db.join("live/once.txt")).unwrap(),
+        b"one pass"
+    );
+    // Paused by hand, a pass does nothing.
+    b.pause_until(kosha_core::now_secs() + 60).unwrap();
+    let mut events = Vec::new();
+    assert!(b.sync_once(&stop, &mut |e| {
+        events.push(matches!(e, RunEvent::Paused(Some(_))))
+    }));
+    assert_eq!(events, [true]);
+    b.pause_until(0).unwrap();
+
     // Past the retention window, old versions and deletions go; unused packs are marked first
     // and removed only by a later clean-up. Everything live still comes down intact.
     let later = kosha_core::now_secs() + RETENTION + 1;
