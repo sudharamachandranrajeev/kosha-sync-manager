@@ -42,7 +42,19 @@
         : `Read back ${r.packsChecked} packs: all fine.`
     })
 
-  onMount(async () => (s = await api.settings()))
+  let name = $state('')
+
+  const rename = () =>
+    run(async () => {
+      await api.renameDevice(name)
+      if (s) s.deviceName = name.trim()
+      return 'Renamed. Other devices see the new name after their next sync.'
+    })
+
+  onMount(async () => {
+    s = await api.settings()
+    name = s.deviceName
+  })
 </script>
 
 <h1>Settings</h1>
@@ -72,6 +84,13 @@
   <label class="check"
     ><input type="checkbox" bind:checked={s.pauseOnBattery} onchange={save} /> Wait while on battery</label
   >
+
+  <h2>This device</h2>
+  <p class="soft">Other devices use this name when they show where a change came from.</p>
+  <div class="row">
+    <input bind:value={name} maxlength="60" aria-label="This device's name" />
+    <button disabled={busy || !name.trim() || name.trim() === s.deviceName} onclick={rename}>Rename</button>
+  </div>
 
   <h2>Starting</h2>
   <label class="check"

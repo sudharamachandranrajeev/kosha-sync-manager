@@ -57,7 +57,7 @@
   {#each list as c (c.root + c.copy)}
     <div class="card item">
       <strong class="path">{c.root}/{c.path}</strong>
-      <p class="soft">The other version came from device {c.device} at {when(c.at)}: <span class="path">{c.copy}</span></p>
+      <p class="soft">The other version came from {c.device} at {when(c.at)}: <span class="path">{c.copy}</span></p>
       <div class="row">
         <button disabled={busy} onclick={() => settle([c], 'mine')}>Keep mine</button>
         <button disabled={busy} onclick={() => settle([c], 'theirs')}>Keep theirs</button>

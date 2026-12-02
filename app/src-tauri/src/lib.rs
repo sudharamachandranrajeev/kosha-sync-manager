@@ -8,7 +8,7 @@
 
 mod tray;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +16,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kosha_core::engine::{Kosha, SyncOptions, VerifyOptions};
-use kosha_core::hub::{FileRow, FolderRow, Mode};
+use kosha_core::device::name_for;
+use kosha_core::hub::{DeviceRow, FileRow, FolderRow, Mode};
 use kosha_core::local::{Activity, Local};
 use kosha_core::manage::{self, Conflict, Keep, Trashed};
 use kosha_core::run::{RunEvent, RunOptions};
@@ -213,8 +214,6 @@ fn overview(s: &Shared) -> Overview {
     } else {
         (Look::Ok, "Everything is up to date.".into())
     };
-    let shown: BTreeSet<String> = needs.iter().map(|n| n.text.clone()).collect();
-    live.notified.retain(|t| shown.contains(t));
     Overview {
         signed_in: account.is_some(),
         email: account.as_ref().map(|a| a.email.clone()),
@@ -237,12 +236,32 @@ fn publish(app: &AppHandle) {
     tray::show(app, o.look, &o.sentence);
     let fresh: Vec<String> = {
         let mut live = s.live.lock().unwrap();
-        o.needs.iter().map(|n| n.text.clone()).filter(|t| live.notified.insert(t.clone())).collect()
+        let before = live.notified.clone();
+        live.notified.retain(|t| o.needs.iter().any(|n| &n.text == t));
+        let fresh: Vec<String> =
+            o.needs.iter().map(|n| n.text.clone()).filter(|t| live.notified.insert(t.clone())).collect();
+        // Kept on disk, so starting the app again does not repeat what was already said.
+        if live.notified != before
+            && let Ok(l) = Local::open(s.kosha.home())
+        {
+            let _ = l.set(NOTIFIED, &serde_json::to_string(&live.notified).unwrap_or_default());
+        }
+        fresh
     };
     for text in fresh {
         let _ = app.notification().builder().title("Kosha needs you").body(text).show();
     }
     let _ = app.emit("status", &o);
+}
+
+const NOTIFIED: &str = "app.notified";
+
+fn notified_before(k: &Kosha) -> BTreeSet<String> {
+    Local::open(k.home())
+        .ok()
+        .and_then(|l| l.get(NOTIFIED).ok().flatten())
+        .and_then(|v| serde_json::from_str(&v).ok())
+        .unwrap_or_default()
 }
 
 fn setting(k: &Kosha, key: &str, default: bool) -> bool {
@@ -593,6 +612,11 @@ fn sync_now(app: AppHandle) {
 
 // ---- Conflicts, trash, versions, activity ----
 
+/// The account's devices and this device's id, for naming who made a change.
+fn devices(k: &Kosha) -> (HashMap<String, DeviceRow>, String) {
+    (k.hub.devices().unwrap_or_default(), k.hub.device_id().unwrap_or_default())
+}
+
 #[derive(Serialize)]
 struct ConflictView {
     root: String,
@@ -602,9 +626,13 @@ struct ConflictView {
 
 #[tauri::command]
 async fn conflicts(s: St<'_>) -> Res<Vec<ConflictView>> {
+    let (devices, me) = devices(&s.kosha);
     let mut out = Vec::new();
     for f in s.kosha.my_folders().map_err(msg)? {
-        out.extend(manage::conflicts(Path::new(&f.path)).into_iter().map(|c| ConflictView { root: f.root.clone(), c }));
+        out.extend(manage::conflicts(Path::new(&f.path)).into_iter().map(|mut c| {
+            c.device = name_for(&devices, &me, &c.device);
+            ConflictView { root: f.root.clone(), c }
+        }));
     }
     Ok(out)
 }
@@ -673,6 +701,7 @@ struct VersionView {
 #[tauri::command]
 async fn history(s: St<'_>, root: String, path: String) -> Res<Vec<VersionView>> {
     let v: Vec<FileRow> = s.kosha.history(&root, path.trim_matches('/')).map_err(msg)?;
+    let (devices, me) = devices(&s.kosha);
     Ok(v.iter()
         .enumerate()
         .map(|(n, r)| VersionView {
@@ -681,7 +710,7 @@ async fn history(s: St<'_>, root: String, path: String) -> Res<Vec<VersionView>>
             at: r.deleted.unwrap_or(r.updated),
             deleted: r.deleted.is_some(),
             current: n == 0 && r.deleted.is_none(),
-            device: r.device.chars().take(8).collect(),
+            device: name_for(&devices, &me, &r.device),
         })
         .collect())
 }
@@ -721,6 +750,9 @@ struct Settings {
     pause_on_battery: bool,
     pause_on_metered: bool,
     autostart: bool,
+    /// This device's name in the account; read only here, changed with `rename_device`.
+    #[serde(default)]
+    device_name: String,
 }
 
 #[tauri::command]
@@ -729,6 +761,7 @@ fn settings(app: AppHandle, s: St) -> Settings {
         pause_on_battery: setting(&s.kosha, "battery", false),
         pause_on_metered: setting(&s.kosha, "metered", true),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        device_name: s.kosha.device_name(),
     }
 }
 
@@ -742,6 +775,14 @@ async fn save_settings(app: AppHandle, s: St<'_>, settings: Settings) -> Res<()>
     let r = if settings.autostart { al.enable() } else { al.disable() };
     r.map_err(|e| format!("could not change starting at login: {e}"))?;
     restart(&app, false);
+    Ok(())
+}
+
+#[tauri::command]
+async fn rename_device(s: St<'_>, name: String) -> Res<()> {
+    s.kosha.rename_device(&name).map_err(msg)?;
+    // Best effort: the new name reaches other devices with the next sync anyway.
+    let _ = s.kosha.hub.sync();
     Ok(())
 }
 
@@ -779,7 +820,11 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(Shared { kosha, live: Mutex::new(Live::default()), run: Mutex::new(None) })
+        .manage(Shared {
+            live: Mutex::new(Live { notified: notified_before(&kosha), ..Live::default() }),
+            kosha,
+            run: Mutex::new(None),
+        })
         .setup(move |app| {
             tray::setup(app)?;
             if !hidden {
@@ -813,6 +858,7 @@ pub fn run() {
             restore_version,
             activity,
             settings,
+            rename_device,
             save_settings,
             pause,
             check_now,

@@ -300,6 +300,23 @@ fn two_devices_sync_both_ways() {
     );
     assert_eq!(files(&da), files(&db));
 
+    // Each running device recorded its name; a rename made on one reaches the other.
+    let (ida, idb) = (a.hub.device_id().unwrap(), b.hub.device_id().unwrap());
+    let seen = b.hub.devices().unwrap();
+    assert!(
+        seen.contains_key(&ida) && seen.contains_key(&idb),
+        "{seen:?}"
+    );
+    assert_eq!(b.device_name(), kosha_core::device::this_device_name());
+    a.rename_device("laptop A").unwrap();
+    a.hub.sync().unwrap();
+    b.hub.sync().unwrap();
+    let names = b.hub.devices().unwrap();
+    assert_eq!(
+        kosha_core::device::name_for(&names, &idb, &ida[..6]),
+        "laptop A"
+    );
+
     // Paused, the loop waits; asked to sync now, it syncs once first and then waits again.
     a.pause_until(kosha_core::now_secs() + 3600).unwrap();
     write(&da, "live/asked.txt", b"sent on request");
@@ -318,7 +335,10 @@ fn two_devices_sync_both_ways() {
     assert!(seen.iter().any(|s| s.starts_with("synced")), "{seen:?}");
     a.pause_until(0).unwrap();
     sync(&b);
-    assert_eq!(std::fs::read(db.join("live/asked.txt")).unwrap(), b"sent on request");
+    assert_eq!(
+        std::fs::read(db.join("live/asked.txt")).unwrap(),
+        b"sent on request"
+    );
 
     // Past the retention window, old versions and deletions go; unused packs are marked first
     // and removed only by a later clean-up. Everything live still comes down intact.

@@ -100,6 +100,8 @@ export interface Settings {
   pauseOnBattery: boolean
   pauseOnMetered: boolean
   autostart: boolean
+  /** This device's name in the account. Change it with renameDevice. */
+  deviceName: string
 }
 
 export const api = {
@@ -132,6 +134,7 @@ export const api = {
   activity: (root: string | null) => invoke<Activity[]>('activity', { root }),
   settings: () => invoke<Settings>('settings'),
   saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
+  renameDevice: (name: string) => invoke<void>('rename_device', { name }),
   pause: (minutes: number) => invoke<void>('pause', { minutes }),
   checkNow: () => invoke<{ packsChecked: number; packsBad: string[] }>('check_now'),
   quit: () => invoke<void>('quit_app'),

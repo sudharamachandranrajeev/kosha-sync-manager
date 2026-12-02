@@ -25,7 +25,9 @@ const CHECK_SAMPLE: usize = 8;
 
 pub enum RunEvent<'a> {
     /// A folder's sync is starting.
-    Syncing { root: &'a str },
+    Syncing {
+        root: &'a str,
+    },
     Synced {
         root: &'a str,
         report: &'a SyncReport,
@@ -209,6 +211,12 @@ impl Kosha {
                 let r = self.hub.sync();
                 if r.is_ok() {
                     self.reached_server();
+                    if let Err(e) = self.announce() {
+                        on(RunEvent::Failed {
+                            root: "",
+                            error: &e,
+                        });
+                    }
                 }
                 match r {
                     Ok(n) if n > 0 => dirty.insert(String::new()),

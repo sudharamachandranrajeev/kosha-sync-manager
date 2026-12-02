@@ -12,6 +12,8 @@
 //!   each part of it goes. Any device can change any device's choices.
 //! - `kosha_versions`: earlier versions of files, kept for the retention window so they can be
 //!   restored. Each holds a copy of the file row it replaced.
+//! - `kosha_devices`: each device's name, keyed by its Brahma device id, so the others can say
+//!   which device made a change.
 //!
 //! The CLI and the app share one `brahma.db`. Every operation takes a file lock and opens the
 //! store afresh.
@@ -34,6 +36,7 @@ pub const PACKS: &str = "kosha_packs";
 pub const SETTINGS: &str = "kosha_settings";
 pub const FOLDERS: &str = "kosha_folders";
 pub const VERSIONS: &str = "kosha_versions";
+pub const DEVICES: &str = "kosha_devices";
 const STORAGE_ROW: &str = "storage";
 /// Prefix of Kosha's secrets in the keyring.
 const APP: &str = "kosha";
@@ -163,6 +166,17 @@ pub struct Storage {
     pub api_key: String,
 }
 
+/// A device on the account.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceRow {
+    pub name: String,
+    /// `linux`, `windows`, `android`, …
+    pub platform: String,
+    /// When it last synced (seconds since 1970), updated at most once a day.
+    pub seen: u64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct AccountInfo {
     pub server: String,
@@ -285,7 +299,7 @@ fn with_store<T>(dir: &Path, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Res
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
     let mut store = SyncStore::open(
         conn,
-        Tables::new(&[], &[FILES, PACKS, SETTINGS, FOLDERS, VERSIONS]),
+        Tables::new(&[], &[FILES, PACKS, SETTINGS, FOLDERS, VERSIONS, DEVICES]),
     )
     .map_err(err)?;
     let out = f(&mut store);
@@ -480,6 +494,15 @@ impl Hub {
             }
             Ok(())
         })
+    }
+
+    /// Every device on the account, keyed by device id.
+    pub fn devices(&self) -> Result<HashMap<String, DeviceRow>> {
+        self.with_store(|s| all(s, DEVICES))
+    }
+
+    pub fn set_device(&self, id: &str, row: &DeviceRow) -> Result<()> {
+        self.with_store(|s| put(s, DEVICES, id, row))
     }
 
     /// Delete rows for good. Their contents are cleared first, so the tombstones are small.

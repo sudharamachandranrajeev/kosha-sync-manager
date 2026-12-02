@@ -9,6 +9,7 @@
 //!   teldrive nor Telegram ever sees a file name or a plain byte.
 
 pub mod crypto;
+pub mod device;
 pub mod engine;
 pub mod hub;
 pub mod local;
