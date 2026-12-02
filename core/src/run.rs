@@ -1,0 +1,246 @@
+//! The background loop behind `kosha run` and the app.
+//!
+//! It syncs each of this device's folders when something in it changes (a file watcher), when
+//! another device changed the index (checked every `poll`), and at least every `rescan` in case
+//! the watcher missed something. Once a day it cleans up; once a week it checks a sample of
+//! packs on the storage server.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use notify::{RecursiveMode, Watcher};
+
+use crate::engine::{
+    CleanReport, Kosha, SyncOptions, SyncReport, TRASH, VerifyOptions, VerifyReport,
+};
+use crate::local::Local;
+use crate::{Error, Result, now_secs};
+
+const DAY: u64 = 24 * 3600;
+/// Packs read back by the weekly check.
+const CHECK_SAMPLE: usize = 8;
+
+pub enum RunEvent<'a> {
+    Synced {
+        root: &'a str,
+        report: &'a SyncReport,
+    },
+    Failed {
+        root: &'a str,
+        error: &'a Error,
+    },
+    Cleaned(&'a CleanReport),
+    Checked(&'a VerifyReport),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RunOptions {
+    /// How often to ask the Brahma server whether another device changed something.
+    pub poll: Duration,
+    /// How long a folder must be quiet after a change before it is synced.
+    pub quiet: Duration,
+    /// Sync every folder at least this often, changed or not.
+    pub rescan: Duration,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        RunOptions {
+            poll: Duration::from_secs(120),
+            quiet: Duration::from_secs(3),
+            rescan: Duration::from_secs(30 * 60),
+        }
+    }
+}
+
+/// A change the watcher reported that a sync should look at (not Kosha's own trash or
+/// temporary files).
+fn interesting(dir: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut parts = rel.components();
+    if parts.next().is_some_and(|c| c.as_os_str() == TRASH) {
+        return false;
+    }
+    !path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(".kosha-tmp-"))
+}
+
+impl Kosha {
+    /// Run until `stop` is set. Errors in one folder are reported and retried later; only a
+    /// failure to start the file watcher ends the loop.
+    pub fn run(
+        &self,
+        stop: &AtomicBool,
+        opts: RunOptions,
+        on: &mut dyn FnMut(RunEvent),
+    ) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(e) = res {
+                let _ = tx.send(e.paths);
+            }
+        })
+        .map_err(|e| Error::Message(format!("could not watch for changes: {e}")))?;
+        let mut watched: Vec<PathBuf> = Vec::new();
+        let mut dirty: HashSet<String> = HashSet::new();
+        let mut last_poll: Option<Instant> = None;
+        let mut last_full: Option<Instant> = None;
+
+        while !stop.load(Ordering::Relaxed) {
+            let folders = match self.my_folders() {
+                Ok(f) => f.into_iter().filter(|f| !f.paused).collect::<Vec<_>>(),
+                Err(e) => {
+                    on(RunEvent::Failed {
+                        root: "",
+                        error: &e,
+                    });
+                    Vec::new()
+                }
+            };
+
+            // Watch exactly the folders there are now.
+            let want: Vec<PathBuf> = folders.iter().map(|f| PathBuf::from(&f.path)).collect();
+            for p in watched.iter().filter(|p| !want.contains(p)) {
+                let _ = watcher.unwatch(p);
+            }
+            watched.retain(|p| want.contains(p));
+            for p in &want {
+                if !watched.contains(p)
+                    && p.is_dir()
+                    && watcher.watch(p, RecursiveMode::Recursive).is_ok()
+                {
+                    watched.push(p.clone());
+                    dirty.insert(String::new()); // first look at a newly watched folder
+                }
+            }
+
+            // Did another device change something?
+            if last_poll.is_none_or(|t| t.elapsed() >= opts.poll) {
+                last_poll = Some(Instant::now());
+                match self.hub.sync() {
+                    Ok(n) if n > 0 => dirty.insert(String::new()),
+                    Ok(_) => false,
+                    Err(e) => {
+                        on(RunEvent::Failed {
+                            root: "",
+                            error: &e,
+                        });
+                        false
+                    }
+                };
+            }
+            let full = dirty.contains("") || last_full.is_none_or(|t| t.elapsed() >= opts.rescan);
+            if full {
+                last_full = Some(Instant::now());
+            }
+            for f in &folders {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !full && !dirty.contains(&f.root) {
+                    continue;
+                }
+                match self.sync(f, SyncOptions::default(), &mut |_| {
+                    !stop.load(Ordering::Relaxed)
+                }) {
+                    Ok(r) => on(RunEvent::Synced {
+                        root: &f.root,
+                        report: &r,
+                    }),
+                    Err(Error::Stopped) => break,
+                    Err(e) => on(RunEvent::Failed {
+                        root: &f.root,
+                        error: &e,
+                    }),
+                }
+            }
+            dirty.clear();
+            // What the sync itself just wrote is not news.
+            while rx.try_recv().is_ok() {}
+
+            self.jobs(on);
+
+            // Wait for a change, a poll, or a stop.
+            let deadline = Instant::now()
+                + opts
+                    .poll
+                    .saturating_sub(last_poll.map_or(opts.poll, |t| t.elapsed()));
+            let mut quiet_until: Option<Instant> = None;
+            while !stop.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if quiet_until.is_some_and(|t| now >= t)
+                    || (quiet_until.is_none() && now >= deadline)
+                {
+                    break;
+                }
+                let wait = quiet_until
+                    .unwrap_or(deadline)
+                    .saturating_duration_since(now)
+                    .min(Duration::from_secs(1));
+                if let Ok(paths) = rx.recv_timeout(wait) {
+                    for path in paths {
+                        if let Some(f) = folders.iter().find(|f| path.starts_with(&f.path))
+                            && interesting(Path::new(&f.path), &path)
+                        {
+                            dirty.insert(f.root.clone());
+                            quiet_until = Some(Instant::now() + opts.quiet);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The daily clean-up and the weekly check, when they are due.
+    fn jobs(&self, on: &mut dyn FnMut(RunEvent)) {
+        let Ok(local) = Local::open(self.home()) else {
+            return;
+        };
+        let due = |key: &str, every: u64| {
+            local
+                .get(key)
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<u64>().ok())
+                .is_none_or(|t| now_secs() >= t + every)
+        };
+        if due("clean", DAY) {
+            match self.clean() {
+                Ok(r) => {
+                    let _ = local.set("clean", &now_secs().to_string());
+                    on(RunEvent::Cleaned(&r));
+                }
+                Err(e) => on(RunEvent::Failed {
+                    root: "",
+                    error: &e,
+                }),
+            }
+        }
+        if due("check", 7 * DAY) {
+            match self.verify(
+                VerifyOptions {
+                    deep: false,
+                    sample: Some(CHECK_SAMPLE),
+                },
+                &mut |_| true,
+            ) {
+                Ok(r) => {
+                    let _ = local.set("check", &now_secs().to_string());
+                    on(RunEvent::Checked(&r));
+                }
+                Err(e) => on(RunEvent::Failed {
+                    root: "",
+                    error: &e,
+                }),
+            }
+        }
+    }
+}

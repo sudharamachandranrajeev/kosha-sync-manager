@@ -23,9 +23,9 @@ there. The server keeps only the list of files. The file contents are kept in Te
 storage costs nothing. Everything is encrypted on your device before it leaves.
 
 > [!WARNING]
-> Kosha is **early alpha**. Today it is a command-line tool that sends a folder up and brings
-> it down on another device. Automatic two-way sync, the desktop app and the Android app are
-> still being built. Keep another copy of anything you cannot lose.
+> Kosha is **early alpha**. Today it is a command-line tool that keeps folders in step both
+> ways while `kosha run` is running. The desktop app, the Android app and ready-made downloads
+> are still being built. Keep another copy of anything you cannot lose.
 
 ## ✨ What it does
 
@@ -38,8 +38,12 @@ storage costs nothing. Everything is encrypted on your device before it leaves.
   is stored once.
 - ✅ **Checked, not trusted.** Every file is checked against its fingerprint when it comes down.
   `kosha verify` reads back what is stored and tells you if anything is damaged.
-- 🛑 **Careful with deletions.** If a push would delete a large part of a folder at once, Kosha
-  holds the deletions and asks you first.
+- 🔁 **Both ways, or one way, per path.** Each folder syncs both ways, send only or receive
+  only, and any part of it can have its own rule, or be left out.
+- 🗑️ **Nothing overwritten in place.** A file a sync replaces or deletes moves to the folder's
+  `.kosha-trash` for 30 days, and Kosha keeps its earlier versions for 30 days too.
+- 🛑 **Careful with deletions.** If a sync would delete a large part of a folder at once, in
+  either direction, Kosha holds the deletions and asks you first.
 - 🤝 **Both copies kept on a clash.** If a file was changed on two devices, the one on your
   device stays and the other is saved beside it.
 - ⏯️ **Picks up where it stopped.** If an upload is interrupted, the next run carries on from
@@ -71,19 +75,38 @@ Ready-made downloads come later. For now, build Kosha from source (see
    kosha connect https://your-teldrive-server
    ```
 
-3. **Send a folder up** under a name of your choice:
+3. **Add a folder** on each device, under the same name everywhere:
 
    ```sh
-   kosha push documents ~/Documents
+   kosha folder add documents ~/Documents
    ```
 
-4. **Bring it down** on another device:
+   Add `send` or `receive` at the end for a one-way folder.
+
+4. **Keep it in step.** Leave this running, or start it when you log in:
 
    ```sh
-   kosha pull documents ~/Documents
+   kosha run
    ```
 
-5. **Check what is stored** whenever you like:
+   It syncs when a file changes, when another device has changes, and every half hour anyway.
+   Use `kosha sync` instead to sync once and stop.
+
+5. **Set rules for parts of a folder** if you need them:
+
+   ```sh
+   kosha folder rule documents scans receive   # scans only come in to this device
+   kosha folder rule documents private off     # private stays on this device
+   ```
+
+6. **Get an old version back:**
+
+   ```sh
+   kosha history documents notes/plan.txt          # lists versions: 0 is the current one
+   kosha restore documents notes/plan.txt 1 ~/plan-old.txt
+   ```
+
+7. **Check what is stored** whenever you like:
 
    ```sh
    kosha verify            # every pack is still intact
@@ -91,6 +114,8 @@ Ready-made downloads come later. For now, build Kosha from source (see
    ```
 
 `kosha status` shows who you are signed in as and which folders Kosha knows about.
+`kosha run` also cleans up once a day and checks a sample of stored packs once a week.
+`kosha push` and `kosha pull` still copy a folder one way, once.
 
 ## 🧩 How it works
 
@@ -115,6 +140,13 @@ flowchart LR
   renamed, moved or overwritten.
 - The list of files, and where each one's chunks are, is stored as end-to-end encrypted
   records in your Brahma account.
+- Each device remembers what every file looked like when it last synced. A file that changed
+  only here is sent; one that changed only elsewhere comes in; one that changed on both sides
+  is a clash, and both versions are kept.
+- A file moved or copied on another device is copied from the one already here, not
+  downloaded again.
+- Packs nothing needs any more are removed in two steps, days apart, so a device that is
+  using one at that moment never loses it.
 
 ## ❓ FAQ
 
@@ -158,6 +190,7 @@ The end-to-end tests need podman or docker, Node 24+ and the Brahma sync server:
 ```sh
 eval "$(scripts/test-teldrive.sh up | sed 's/^/export /')"   # a throwaway teldrive on this computer
 cargo test -p kosha-core --test round_trip -- --ignored --nocapture
+cargo test -p kosha-core --test two_way -- --ignored --nocapture     # two-way sync and a random soak
 cargo build --release && cargo test --release -p kosha-core --test kill_resume -- --ignored --nocapture
 scripts/test-teldrive.sh down
 ```
@@ -172,7 +205,7 @@ Builds go to `../target`, outside the repository folder.
 <summary><b>Layout</b></summary>
 
 - `core/`: the engine: chunking, encryption, packs, the teldrive client, the Brahma index,
-  push, pull and verify.
+  sync, clean-up and verify. `core/src/run.rs` is the background loop.
 - `cli/`: the `kosha` command.
 - `scripts/test-teldrive.sh`: the throwaway test server.
 </details>

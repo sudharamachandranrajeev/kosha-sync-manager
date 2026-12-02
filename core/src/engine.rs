@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::Keys;
-use crate::hub::{FileRow, Hub, PackRow, Storage};
+use crate::hub::{FileRow, FolderRow, Hub, Mode, PackRow, Storage, VersionRow};
 use crate::local::{Baseline, Local};
 use crate::pack::{AVG_CHUNK, ChunkRef, INLINE_CHUNKS, MAX_CHUNK, MIN_CHUNK, PackWriter};
 use crate::teldrive::Teldrive;
@@ -49,30 +49,51 @@ pub enum Event<'a> {
 pub type Progress<'a> = &'a mut dyn FnMut(&Event) -> bool;
 
 #[derive(Debug, Default, Serialize)]
-pub struct PushReport {
-    pub new: u64,
-    pub changed: u64,
-    pub same: u64,
-    pub deleted: u64,
-    /// Deletions not sent: too many at once, or part of the folder could not be read.
+pub struct SyncReport {
+    /// Files sent that were not in Kosha yet.
+    pub sent_new: u64,
+    /// Files sent that replaced an earlier version.
+    pub sent_changed: u64,
+    /// Deletions made here and sent.
+    pub sent_deleted: u64,
+    /// Deletions not carried out, in either direction: too many at once, or part of the folder
+    /// could not be read.
     pub held_deletes: u64,
     pub held_reason: Option<String>,
+    /// Files written here because they changed elsewhere.
+    pub received: u64,
+    /// Files here moved to the folder's `.kosha-trash` because they were deleted elsewhere.
+    pub trashed: u64,
+    pub same: u64,
+    /// `path -> copy`: changed on both sides; this device's version stays, the other is beside it.
+    pub conflicts: Vec<String>,
     pub packs: u64,
     pub bytes_sent: u64,
     pub bytes_read: u64,
+    pub bytes_fetched: u64,
+    /// Received files that were copied from a file already here (a move elsewhere) instead of
+    /// being fetched.
+    pub copied_here: u64,
+    pub failed: Vec<String>,
     pub skipped: Vec<String>,
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SyncOptions {
+    /// Carry out a large deletion (more than 20 files and more than a tenth of the folder).
+    pub allow_mass_delete: bool,
+}
+
 #[derive(Debug, Default, Serialize)]
-pub struct PullReport {
-    pub pulled: u64,
-    pub same: u64,
-    pub conflicts: Vec<String>,
-    /// Deleted on another device, still here (sync of deletions comes with two-way sync).
-    pub deleted_elsewhere: u64,
-    pub bytes_fetched: u64,
-    pub failed: Vec<String>,
-    pub skipped: Vec<String>,
+pub struct CleanReport {
+    pub versions_dropped: u64,
+    pub deletions_dropped: u64,
+    /// Unused packs marked for removal by a later clean-up.
+    pub packs_marked: u64,
+    /// Marked packs that turned out to be in use again, unmarked.
+    pub packs_kept: u64,
+    pub packs_dropped: u64,
+    pub bytes_freed: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -81,12 +102,6 @@ pub struct VerifyReport {
     pub packs_bad: Vec<String>,
     pub files_checked: u64,
     pub files_bad: Vec<String>,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct PushOptions {
-    /// Send a large deletion (more than 20 files and more than a tenth of the folder) anyway.
-    pub allow_mass_delete: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -393,6 +408,7 @@ impl Kosha {
                 hash: meta.hash.clone(),
                 device: device.clone(),
                 created: now_secs(),
+                dropped: None,
             };
             self.hub.record(Some((id, &row)), &[])?;
             local.add_chunks(&meta.refs)?;
@@ -402,40 +418,256 @@ impl Kosha {
         Ok(sent)
     }
 
-    /// Send the folder `dir` as Kosha folder `root`.
+    /// Hold the sync lock: one sync at a time per device, whether from the CLI or the app.
+    fn lock(&self) -> Result<File> {
+        std::fs::create_dir_all(&self.home)?;
+        let f = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.home.join("sync.lock"))?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    /// Send folder `dir` as Kosha folder `root`, one way: changes made elsewhere are not taken.
     pub fn push(
         &self,
         root: &str,
         dir: &Path,
-        opts: PushOptions,
+        opts: SyncOptions,
         progress: Progress,
-    ) -> Result<PushReport> {
+    ) -> Result<SyncReport> {
+        self.sync(&FolderRow::one_way(root, dir, Mode::Send), opts, progress)
+    }
+
+    /// Bring Kosha folder `root` into `dir`, one way: changes made here are not sent.
+    pub fn pull(&self, root: &str, dir: &Path, progress: Progress) -> Result<SyncReport> {
+        self.sync(
+            &FolderRow::one_way(root, dir, Mode::Receive),
+            SyncOptions::default(),
+            progress,
+        )
+    }
+
+    /// Bring one folder in step with Kosha, both ways where its rules allow.
+    ///
+    /// Each file is compared three ways: as it is on disk, as it was when this device last
+    /// sent or received it (its baseline), and as it is in the index. Whatever changed on one
+    /// side only goes to the other. A file changed on both sides is a conflict: this device's
+    /// version stays and the other is written beside it. No file here is ever overwritten or
+    /// deleted in place: the old one moves to the folder's `.kosha-trash` first.
+    pub fn sync(
+        &self,
+        folder: &FolderRow,
+        opts: SyncOptions,
+        progress: Progress,
+    ) -> Result<SyncReport> {
+        let root = folder.root.as_str();
         check_root(root)?;
+        let dir = PathBuf::from(&folder.path);
+        if folder.mode.receives() {
+            std::fs::create_dir_all(&dir)?;
+        }
         if !dir.is_dir() {
             return Err(Error::Message(format!("{} is not a folder", dir.display())));
         }
+        let _lock = self.lock()?;
         let keys = self.keys()?;
         self.hub.sync()?;
         let td = self.storage()?;
-        let folder = td.folder(PACKS_FOLDER)?;
+        let packs_folder = td.folder(PACKS_FOLDER)?;
         let device = self.hub.device_id()?;
         let mut local = Local::open(&self.home)?;
-        let mut report = PushReport::default();
-        report.packs += self.finish_spool(&td, &folder, &mut local, progress)?;
+        let mut report = SyncReport::default();
+        report.packs += self.finish_spool(&td, &packs_folder, &mut local, progress)?;
         let packs = self.hub.packs()?;
-        local.retain_packs(&|p| packs.contains_key(p))?;
-        let existing: HashMap<String, (String, FileRow)> = self
+        // Chunks in packs a clean-up has marked for removal are not reused.
+        local.retain_packs(&|p| packs.get(p).is_some_and(|r| r.dropped.is_none()))?;
+        purge_trash(&dir);
+
+        let index: HashMap<String, (String, FileRow)> = self
             .hub
             .files()?
             .into_iter()
             .filter(|(_, r)| r.root == root)
             .map(|(id, r)| (r.path.clone(), (id, r)))
             .collect();
+        let bases = local.baselines(root)?;
+        let (disk, unreadable) = scan(&dir, folder, &mut report, progress)?;
 
+        // Decide.
+        let mut send: Vec<String> = Vec::new();
+        let mut delete_there: Vec<String> = Vec::new();
+        let mut receive: Vec<(FileRow, Get)> = Vec::new();
+        let mut trash_here: Vec<(String, OnDisk)> = Vec::new();
+        let mut forget: Vec<String> = Vec::new();
+        let mut rebase: Vec<(String, Baseline)> = Vec::new();
+        let mut paths: Vec<&String> = disk
+            .keys()
+            .chain(bases.keys())
+            .chain(index.keys())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        for path in paths {
+            let mode = folder.mode_for(path);
+            if mode == Mode::Off {
+                continue;
+            }
+            let d = disk.get(path);
+            let b = bases.get(path);
+            let row = index.get(path).map(|(_, r)| r);
+            let live = row.filter(|r| r.deleted.is_none());
+            let here_changed = match (d, b) {
+                (Some(d), Some(b)) if d.size == b.size && d.mtime == b.mtime_ns => false,
+                (Some(d), Some(b)) if d.size == b.size => {
+                    // Touched but maybe not edited: the hash decides.
+                    match hash_file(&dir.join(path)) {
+                        Ok(h) if h == b.hash => {
+                            rebase.push((
+                                path.clone(),
+                                Baseline {
+                                    mtime_ns: d.mtime,
+                                    ..b.clone()
+                                },
+                            ));
+                            false
+                        }
+                        _ => true,
+                    }
+                }
+                (Some(_), _) => true,
+                (None, _) => false,
+            };
+            let here_deleted = d.is_none() && b.is_some();
+            let there_changed = match (live, b) {
+                (Some(r), Some(b)) => r.hash != b.hash,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            let there_deleted = b.is_some() && row.is_some_and(|r| r.deleted.is_some());
+
+            if here_changed && there_changed {
+                let (d, r) = (d.unwrap(), live.unwrap());
+                if hash_file(&dir.join(path)).ok().as_deref() == Some(r.hash.as_str()) {
+                    rebase.push((
+                        path.clone(),
+                        Baseline {
+                            size: d.size,
+                            mtime_ns: d.mtime,
+                            hash: r.hash.clone(),
+                        },
+                    ));
+                    report.same += 1;
+                    continue;
+                }
+                if mode.receives() {
+                    receive.push((r.clone(), Get::Beside));
+                }
+                if mode.sends() {
+                    send.push(path.clone());
+                } else {
+                    // Receive only: keep the edit here, and do not raise the conflict again.
+                    rebase.push((
+                        path.clone(),
+                        Baseline {
+                            size: d.size,
+                            mtime_ns: d.mtime,
+                            hash: r.hash.clone(),
+                        },
+                    ));
+                }
+            } else if here_changed && there_deleted {
+                if mode.sends() {
+                    send.push(path.clone());
+                } else {
+                    forget.push(path.clone());
+                }
+            } else if here_changed {
+                if mode.sends() {
+                    send.push(path.clone());
+                }
+            } else if here_deleted && there_changed {
+                if mode.receives() {
+                    receive.push((live.unwrap().clone(), Get::Into(None)));
+                } else {
+                    forget.push(path.clone());
+                }
+            } else if here_deleted && live.is_none() {
+                forget.push(path.clone());
+            } else if here_deleted {
+                if mode.sends() {
+                    delete_there.push(path.clone());
+                } else if mode.receives() {
+                    receive.push((live.unwrap().clone(), Get::Into(None)));
+                }
+            } else if there_changed {
+                if mode.receives() {
+                    receive.push((live.unwrap().clone(), Get::Into(d.copied())));
+                }
+            } else if there_deleted {
+                if mode.receives() {
+                    trash_here.push((path.clone(), *d.unwrap()));
+                } else if mode.sends() {
+                    send.push(path.clone());
+                }
+            } else if d.is_some() {
+                report.same += 1;
+            }
+        }
+        local.set_baselines(root, &rebase)?;
+        local.forget_baselines(root, &forget)?;
+
+        // Hold deletions that look like an accident, in both directions.
+        let live_count = index.values().filter(|(_, r)| r.deleted.is_none()).count();
+        let too_many = |n: usize, of: usize| n > 20 && n * 10 > of && !opts.allow_mass_delete;
+        if !delete_there.is_empty() {
+            let why = if unreadable {
+                Some("part of the folder could not be read".to_string())
+            } else if too_many(delete_there.len(), live_count) {
+                Some(format!(
+                    "{} of {live_count} files would be deleted at once",
+                    delete_there.len()
+                ))
+            } else {
+                None
+            };
+            if why.is_some() {
+                report.held_deletes += delete_there.len() as u64;
+                report.held_reason = why;
+                delete_there.clear();
+            }
+        }
+        if too_many(trash_here.len(), disk.len()) {
+            report.held_deletes += trash_here.len() as u64;
+            report.held_reason = Some(format!(
+                "{} of {} files here were deleted elsewhere at once",
+                trash_here.len(),
+                disk.len()
+            ));
+            trash_here.clear();
+        }
+
+        // Send. Versions being replaced are kept first, so a crash never loses one.
+        let now = now_secs();
+        let replaced: Vec<VersionRow> = send
+            .iter()
+            .chain(delete_there.iter())
+            .filter_map(|p| index.get(p))
+            .filter(|(_, r)| r.deleted.is_none() || r.deleted.is_some_and(|t| now < t + RETENTION))
+            .map(|(_, r)| VersionRow {
+                file: r.clone(),
+                replaced: now,
+            })
+            .collect();
+        for batch in replaced.chunks(ROW_BATCH) {
+            self.hub.add_versions(batch)?;
+        }
         let mut p = Pusher {
             kosha: self,
             td: &td,
-            folder: &folder,
+            folder: &packs_folder,
             keys: &keys,
             device: &device,
             root,
@@ -446,223 +678,74 @@ impl Kosha {
             ready: Vec::new(),
             report,
         };
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut unreadable = false;
-        for entry in walkdir::WalkDir::new(dir)
-            .follow_links(false)
-            .sort_by_file_name()
-        {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    unreadable = true;
-                    p.report.skipped.push(format!("{e}"));
-                    continue;
-                }
-            };
-            if entry.depth() == 0 || entry.file_type().is_dir() {
-                continue;
-            }
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(TMP_PREFIX))
-            {
-                continue;
-            }
-            let Some(rel) = rel_path(dir, entry.path()) else {
-                p.report.skipped.push(format!(
-                    "{} (name is not valid UTF-8)",
-                    entry.path().display()
-                ));
-                unreadable = true;
-                continue;
-            };
-            if !entry.file_type().is_file() {
-                if entry.file_type().is_symlink() {
-                    p.report
-                        .skipped
-                        .push(format!("{rel} (link; links are not synced yet)"));
-                }
-                continue;
-            }
-            seen.insert(rel.clone());
-            if !progress(&Event::File { path: &rel }) {
-                return Err(Error::Stopped);
-            }
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    p.report.skipped.push(format!("{rel} ({e})"));
-                    continue;
-                }
-            };
-            let (size, mtime, exec) = (meta.len(), mtime_ns(&meta), is_exec(&meta));
-            let old = existing.get(&rel).filter(|(_, r)| r.deleted.is_none());
-            if old.is_some_and(|(_, r)| r.size == size && r.mtime_ns == mtime && r.exec == exec) {
-                p.report.same += 1;
-                continue;
-            }
-            match p.add_file(entry.path(), &rel, size, mtime, exec, progress) {
+        for rel in &send {
+            let d = disk[rel];
+            match p.add_file(&dir.join(rel), rel, d.size, d.mtime, d.exec, progress) {
                 Ok(true) => {
-                    if old.is_some() {
-                        p.report.changed += 1
+                    if index.get(rel).is_some_and(|(_, r)| r.deleted.is_none()) {
+                        p.report.sent_changed += 1
                     } else {
-                        p.report.new += 1
+                        p.report.sent_new += 1
                     }
                 }
                 Ok(false) => p
                     .report
                     .skipped
-                    .push(format!("{rel} (changed while being read; next run)")),
+                    .push(format!("{rel} (changed while being read; next time)")),
                 Err(Error::Io(e)) => p.report.skipped.push(format!("{rel} ({e})")),
                 Err(e) => return Err(e),
             }
         }
         p.flush(progress)?;
         p.write_ready()?;
+        let (mut local, mut report) = (p.local, p.report);
+        if !delete_there.is_empty() {
+            let rows: Vec<(String, FileRow)> = delete_there
+                .iter()
+                .map(|path| {
+                    let (id, r) = &index[path];
+                    (
+                        id.clone(),
+                        FileRow {
+                            deleted: Some(now),
+                            updated: now,
+                            device: device.clone(),
+                            ..r.clone()
+                        },
+                    )
+                })
+                .collect();
+            for batch in rows.chunks(ROW_BATCH) {
+                self.hub.record(None, batch)?;
+            }
+            local.forget_baselines(root, &delete_there)?;
+            report.sent_deleted = rows.len() as u64;
+        }
 
-        // Deletions.
-        let gone: Vec<&(String, FileRow)> = existing
-            .iter()
-            .filter(|(path, (_, r))| r.deleted.is_none() && !seen.contains(*path))
-            .map(|(_, v)| v)
-            .collect();
-        let live = existing
-            .values()
-            .filter(|(_, r)| r.deleted.is_none())
-            .count();
-        if !gone.is_empty() {
-            let reason = if unreadable {
-                Some("part of the folder could not be read".to_string())
-            } else if gone.len() > 20 && gone.len() * 10 > live && !opts.allow_mass_delete {
-                Some(format!(
-                    "{} of {live} files would be deleted at once",
-                    gone.len()
-                ))
-            } else {
-                None
-            };
-            if reason.is_some() {
-                p.report.held_deletes = gone.len() as u64;
-                p.report.held_reason = reason;
-            } else {
-                let now = now_secs();
-                let rows: Vec<(String, FileRow)> = gone
-                    .iter()
-                    .map(|(id, r)| {
-                        (
-                            id.clone(),
-                            FileRow {
-                                deleted: Some(now),
-                                updated: now,
-                                device: device.clone(),
-                                ..r.clone()
-                            },
-                        )
-                    })
-                    .collect();
-                for batch in rows.chunks(ROW_BATCH) {
-                    self.hub.record(None, batch)?;
-                }
-                let paths: Vec<String> = rows.iter().map(|(_, r)| r.path.clone()).collect();
-                p.local.forget_baselines(root, &paths)?;
-                p.report.deleted = rows.len() as u64;
+        // Receive, in storage order so whole packs are read once. Files already here with the
+        // right contents (moved or copied elsewhere) are copied instead of fetched.
+        let mut have: HashMap<&str, &str> = HashMap::new();
+        for (path, d) in &disk {
+            if let Some(b) = bases
+                .get(path)
+                .filter(|b| b.size == d.size && b.mtime_ns == d.mtime)
+            {
+                have.insert(b.hash.as_str(), path.as_str());
             }
         }
-        self.hub.sync()?;
-        Ok(p.report)
-    }
-
-    /// Bring Kosha folder `root` into `dir`.
-    pub fn pull(&self, root: &str, dir: &Path, progress: Progress) -> Result<PullReport> {
-        check_root(root)?;
-        let keys = self.keys()?;
-        self.hub.sync()?;
-        let td = self.storage()?;
-        std::fs::create_dir_all(dir)?;
-        let mut local = Local::open(&self.home)?;
-        let packs = self.hub.packs()?;
-        let mut report = PullReport::default();
-        clean_tmp(dir);
-
-        let mut rows: Vec<FileRow> = self
-            .hub
-            .files()?
-            .into_values()
-            .filter(|r| r.root == root)
-            .collect();
-        report.deleted_elsewhere = rows
-            .iter()
-            .filter(|r| r.deleted.is_some() && safe_join(dir, &r.path).is_some_and(|p| p.exists()))
-            .count() as u64;
-        rows.retain(|r| r.deleted.is_none());
-
-        // Decide what each file needs.
-        let mut todo: Vec<(FileRow, PathBuf, bool)> = Vec::new(); // row, destination, is a conflict copy
-        let mut same: Vec<(String, Baseline)> = Vec::new();
-        for row in rows {
-            let Some(target) = safe_join(dir, &row.path) else {
-                report.skipped.push(format!("{} (unsafe path)", row.path));
-                continue;
-            };
-            match std::fs::symlink_metadata(&target) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    todo.push((row, target, false))
-                }
-                Err(e) => report.skipped.push(format!("{} ({e})", row.path)),
-                Ok(m) if !m.is_file() => report
-                    .skipped
-                    .push(format!("{} (a folder or link is in the way)", row.path)),
-                Ok(m) => {
-                    let (size, mtime) = (m.len(), mtime_ns(&m));
-                    let base = Baseline {
-                        size: row.size,
-                        mtime_ns: row.mtime_ns,
-                        hash: row.hash.clone(),
-                    };
-                    if size == row.size && mtime == row.mtime_ns {
-                        report.same += 1;
-                        same.push((row.path.clone(), base));
-                        continue;
-                    }
-                    if size == row.size
-                        && hash_file(&target).ok().as_deref() == Some(row.hash.as_str())
-                    {
-                        report.same += 1;
-                        same.push((
-                            row.path.clone(),
-                            Baseline {
-                                mtime_ns: mtime,
-                                ..base
-                            },
-                        ));
-                        continue;
-                    }
-                    let unchanged_here = local
-                        .baseline(root, &row.path)?
-                        .is_some_and(|b| b.size == size && b.mtime_ns == mtime);
-                    if unchanged_here {
-                        todo.push((row, target, false));
-                    } else {
-                        let copy = conflict_name(&target, &row.device);
-                        todo.push((row, copy, true));
-                    }
-                }
-            }
-        }
-        local.set_baselines(root, &same)?;
-
-        // Fetch in storage order, so whole packs are read once.
-        let loc = |r: &FileRow| -> (String, u64) {
-            let first = r.manifest.as_ref().or(r.chunks.first());
-            first
+        let loc = |r: &FileRow| {
+            r.manifest
+                .as_ref()
+                .or(r.chunks.first())
                 .map(|c| (c.pack().to_string(), c.offset()))
                 .unwrap_or_default()
         };
-        todo.sort_by_key(|(r, _, _)| loc(r));
+        receive.sort_by_key(|(r, _)| loc(r));
         let mut need: HashMap<String, u64> = HashMap::new();
-        for (r, _, _) in &todo {
+        for (r, _) in receive
+            .iter()
+            .filter(|(r, _)| !have.contains_key(r.hash.as_str()))
+        {
             for c in r.manifest.iter().chain(r.chunks.iter()) {
                 *need.entry(c.pack().to_string()).or_default() += c.len() as u64;
             }
@@ -679,44 +762,101 @@ impl Kosha {
             fetched: 0,
         };
         let mut done: Vec<(String, Baseline)> = Vec::new();
-        for (row, dest, conflict) in todo {
-            match write_file(&keys, &mut fetch, &row, &dest) {
-                Ok(()) => {
-                    if conflict {
-                        let copy = dest
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !progress(&Event::Conflict {
-                            path: &row.path,
-                            copy: &copy,
-                        }) {
-                            return Err(Error::Stopped);
-                        }
-                        report.conflicts.push(format!("{} -> {copy}", row.path));
-                    } else {
-                        report.pulled += 1;
-                        done.push((
-                            row.path.clone(),
-                            Baseline {
-                                size: row.size,
-                                mtime_ns: row.mtime_ns,
-                                hash: row.hash.clone(),
-                            },
-                        ));
-                        if !progress(&Event::Pulled { path: &row.path }) {
-                            local.set_baselines(root, &done)?;
-                            return Err(Error::Stopped);
-                        }
+        for (row, get) in receive {
+            let Some(dest) = safe_join(&dir, &row.path) else {
+                report.skipped.push(format!("{} (unsafe path)", row.path));
+                continue;
+            };
+            let parent = dest.parent().unwrap_or(&dir);
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                report.failed.push(format!("{} ({e})", row.path));
+                continue;
+            }
+            let tmp = parent.join(format!("{TMP_PREFIX}{}", crate::random_id()));
+            let copied = match have.get(row.hash.as_str()) {
+                Some(src) => copy_to(&dir.join(src), &row, &tmp).is_ok(),
+                None => false,
+            };
+            let got = if copied {
+                Ok(())
+            } else {
+                fetch_to(&keys, &mut fetch, &row, &tmp)
+            };
+            if let Err(e) = got {
+                let _ = std::fs::remove_file(&tmp);
+                match e {
+                    Error::Integrity(_) | Error::Io(_) => {
+                        report.failed.push(format!("{} ({e})", row.path));
+                        continue;
+                    }
+                    e => {
+                        local.set_baselines(root, &done)?;
+                        return Err(e);
                     }
                 }
-                Err(e @ (Error::Integrity(_) | Error::Io(_))) => {
-                    report.failed.push(format!("{} ({e})", row.path))
+            }
+            // Put it in place, unless the file here changed while this sync ran.
+            let beside = match get {
+                Get::Beside => true,
+                Get::Into(None) => dest.symlink_metadata().is_ok(),
+                Get::Into(Some(was)) => {
+                    if OnDisk::of(&dest).is_some_and(|now| now == was) {
+                        match to_trash(&dir, &row.path, now) {
+                            Ok(()) => false,
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&tmp);
+                                report.failed.push(format!(
+                                    "{} (could not move the old one to the trash: {e})",
+                                    row.path
+                                ));
+                                continue;
+                            }
+                        }
+                    } else {
+                        true
+                    }
                 }
-                Err(e) => {
+            };
+            let target = if beside {
+                conflict_name(&dest, &row.device)
+            } else {
+                dest
+            };
+            if let Err(e) = std::fs::rename(&tmp, &target) {
+                let _ = std::fs::remove_file(&tmp);
+                report.failed.push(format!("{} ({e})", row.path));
+                continue;
+            }
+            if copied {
+                report.copied_here += 1;
+            }
+            if beside {
+                let copy = target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !progress(&Event::Conflict {
+                    path: &row.path,
+                    copy: &copy,
+                }) {
                     local.set_baselines(root, &done)?;
-                    return Err(e);
+                    return Err(Error::Stopped);
+                }
+                report.conflicts.push(format!("{} -> {copy}", row.path));
+            } else {
+                report.received += 1;
+                done.push((
+                    row.path.clone(),
+                    Baseline {
+                        size: row.size,
+                        mtime_ns: row.mtime_ns,
+                        hash: row.hash.clone(),
+                    },
+                ));
+                if !progress(&Event::Pulled { path: &row.path }) {
+                    local.set_baselines(root, &done)?;
+                    return Err(Error::Stopped);
                 }
             }
             if done.len() >= ROW_BATCH {
@@ -726,6 +866,27 @@ impl Kosha {
         }
         local.set_baselines(root, &done)?;
         report.bytes_fetched = fetch.fetched;
+
+        // Deleted elsewhere: into the trash, unless it changed here while this sync ran.
+        let mut gone = Vec::new();
+        for (path, was) in trash_here {
+            let here = dir.join(&path);
+            if OnDisk::of(&here) != Some(was) {
+                continue;
+            }
+            match to_trash(&dir, &path, now) {
+                Ok(()) => {
+                    report.trashed += 1;
+                    remove_empty_parents(&dir, &here);
+                    gone.push(path);
+                }
+                Err(e) => report
+                    .failed
+                    .push(format!("{path} (could not move it to the trash: {e})")),
+            }
+        }
+        local.forget_baselines(root, &gone)?;
+        self.hub.sync()?;
         Ok(report)
     }
 
@@ -817,6 +978,233 @@ impl Kosha {
         Ok(report)
     }
 
+    fn folder_id(&self, keys: &Keys, device: &str, root: &str) -> String {
+        keys.row_id(&format!("folder\0{device}"), root)
+    }
+
+    /// Every device's folders, by row id.
+    pub fn all_folders(&self) -> Result<HashMap<String, FolderRow>> {
+        self.hub.folders()
+    }
+
+    /// This device's folders, by name.
+    pub fn my_folders(&self) -> Result<Vec<FolderRow>> {
+        let device = self.hub.device_id()?;
+        let mut v: Vec<FolderRow> = self
+            .hub
+            .folders()?
+            .into_values()
+            .filter(|f| f.device == device)
+            .collect();
+        v.sort_by(|a, b| a.root.cmp(&b.root));
+        Ok(v)
+    }
+
+    /// Add or change a folder (any device's). An empty `device` means this one.
+    pub fn set_folder(&self, mut row: FolderRow) -> Result<()> {
+        check_root(&row.root)?;
+        if row.device.is_empty() {
+            row.device = self.hub.device_id()?;
+            let path = Path::new(&row.path);
+            if !path.is_absolute() {
+                return Err(Error::Message(format!("{} is not a full path", row.path)));
+            }
+        }
+        for r in &row.rules {
+            if r.path.split('/').any(|p| p == "..") {
+                return Err(Error::Message(format!(
+                    "'{}' cannot be a rule path",
+                    r.path
+                )));
+            }
+        }
+        let keys = self.keys()?;
+        self.hub
+            .set_folder(&self.folder_id(&keys, &row.device, &row.root), &row)?;
+        self.hub.sync()?;
+        Ok(())
+    }
+
+    /// Stop syncing a folder on a device. Its files stay where they are, here and in Kosha.
+    pub fn remove_folder(&self, device: &str, root: &str) -> Result<()> {
+        let keys = self.keys()?;
+        let device = if device.is_empty() {
+            self.hub.device_id()?
+        } else {
+            device.to_string()
+        };
+        self.hub
+            .remove(crate::hub::FOLDERS, &[self.folder_id(&keys, &device, root)])?;
+        self.hub.sync()?;
+        Ok(())
+    }
+
+    /// The versions of one file, newest first: the current one (if any), then earlier ones.
+    pub fn history(&self, root: &str, path: &str) -> Result<Vec<FileRow>> {
+        self.hub.sync()?;
+        let mut out: Vec<FileRow> = self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.root == root && r.path == path)
+            .collect();
+        let mut old: Vec<VersionRow> = self
+            .hub
+            .versions()?
+            .into_values()
+            .filter(|v| v.file.root == root && v.file.path == path)
+            .collect();
+        old.sort_by_key(|v| std::cmp::Reverse(v.replaced));
+        out.extend(old.into_iter().map(|v| v.file));
+        out.dedup_by(|a, b| a.hash == b.hash && a.deleted == b.deleted);
+        Ok(out)
+    }
+
+    /// Write one version of a file (from [`Kosha::history`]) to `to`, which must not exist.
+    pub fn restore(&self, row: &FileRow, to: &Path) -> Result<()> {
+        if to.symlink_metadata().is_ok() {
+            return Err(Error::Message(format!("{} already exists", to.display())));
+        }
+        let keys = self.keys()?;
+        let td = self.storage()?;
+        let packs = self.hub.packs()?;
+        let parent = to
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!("{TMP_PREFIX}{}", crate::random_id()));
+        let mut fetch = Fetcher {
+            td: &td,
+            packs: &packs,
+            need: HashMap::new(),
+            cache: VecDeque::new(),
+            fetched: 0,
+        };
+        let r =
+            fetch_to(&keys, &mut fetch, row, &tmp).and_then(|()| Ok(std::fs::rename(&tmp, to)?));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r
+    }
+
+    /// Forget versions and deletions older than the retention window, then remove packs that
+    /// nothing needs any more and that are older than the window too (so a pack whose file
+    /// rows have not arrived from another device yet is never taken).
+    pub fn clean(&self) -> Result<CleanReport> {
+        self.clean_at(now_secs())
+    }
+
+    /// [`Kosha::clean`] as if the time were `now`, so tests can step past the windows.
+    #[doc(hidden)]
+    pub fn clean_at(&self, now: u64) -> Result<CleanReport> {
+        let _lock = self.lock()?;
+        let keys = self.keys()?;
+        self.hub.sync()?;
+        let td = self.storage()?;
+        let mut report = CleanReport::default();
+        let expired = |t: u64| now >= t.saturating_add(RETENTION);
+
+        let versions = self.hub.versions()?;
+        let files = self.hub.files()?;
+        let old_versions: Vec<String> = versions
+            .iter()
+            .filter(|(_, v)| expired(v.replaced))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let old_deleted: Vec<String> = files
+            .iter()
+            .filter(|(_, r)| r.deleted.is_some_and(expired))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for batch in old_versions.chunks(ROW_BATCH) {
+            self.hub.remove(crate::hub::VERSIONS, batch)?;
+        }
+        for batch in old_deleted.chunks(ROW_BATCH) {
+            self.hub.remove(crate::hub::FILES, batch)?;
+        }
+        report.versions_dropped = old_versions.len() as u64;
+        report.deletions_dropped = old_deleted.len() as u64;
+
+        let old_versions: HashSet<String> = old_versions.into_iter().collect();
+        let old_deleted: HashSet<String> = old_deleted.into_iter().collect();
+        let keep = files
+            .iter()
+            .filter(|(id, _)| !old_deleted.contains(*id))
+            .map(|(_, r)| r)
+            .chain(
+                versions
+                    .iter()
+                    .filter(|(id, _)| !old_versions.contains(*id))
+                    .map(|(_, v)| &v.file),
+            );
+        let packs = self.hub.packs()?;
+        let mut fetch = Fetcher {
+            td: &td,
+            packs: &packs,
+            need: HashMap::new(),
+            cache: VecDeque::new(),
+            fetched: 0,
+        };
+        let mut used: HashSet<String> = HashSet::new();
+        for r in keep {
+            for c in r.chunks.iter().chain(r.manifest.iter()) {
+                used.insert(c.pack().to_string());
+            }
+            if r.manifest.is_some() {
+                // A manifest that cannot be read stops the clean-up: nothing is removed blind.
+                for c in chunk_list(&keys, &mut fetch, r)? {
+                    used.insert(c.pack().to_string());
+                }
+            }
+        }
+        // Two steps, so a device that reused a pack's chunks just as this ran never loses them:
+        // first mark the pack (devices stop reusing it once they see the mark), and only on a
+        // clean-up at least DROP_GRACE later remove it, if it is still unused.
+        let mut gone = Vec::new();
+        for (id, p) in &packs {
+            match (used.contains(id), p.dropped) {
+                (true, Some(_)) => {
+                    self.hub.record(
+                        Some((
+                            id,
+                            &PackRow {
+                                dropped: None,
+                                ..p.clone()
+                            },
+                        )),
+                        &[],
+                    )?;
+                    report.packs_kept += 1;
+                }
+                (false, Some(t)) if now >= t.saturating_add(DROP_GRACE) => {
+                    td.trash(&p.remote)?;
+                    gone.push(id.clone());
+                    report.packs_dropped += 1;
+                    report.bytes_freed += p.size;
+                }
+                (false, None) if expired(p.created) => {
+                    self.hub.record(
+                        Some((
+                            id,
+                            &PackRow {
+                                dropped: Some(now),
+                                ..p.clone()
+                            },
+                        )),
+                        &[],
+                    )?;
+                    report.packs_marked += 1;
+                }
+                _ => {}
+            }
+        }
+        self.hub.remove(crate::hub::PACKS, &gone)?;
+        self.hub.sync()?;
+        Ok(report)
+    }
+
     /// Each folder in the index: its name, live files and their total size.
     pub fn folders(&self) -> Result<Vec<(String, u64, u64)>> {
         let mut by: HashMap<String, (u64, u64)> = HashMap::new();
@@ -857,22 +1245,6 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 /// Remove temporary files a killed pull left behind.
-fn clean_tmp(dir: &Path) {
-    for e in walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(|e| e.ok())
-    {
-        if e.file_type().is_file()
-            && e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(TMP_PREFIX))
-        {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-}
-
 /// The chunk list of a file row, reading its manifest if it has one.
 fn chunk_list(keys: &Keys, fetch: &mut Fetcher, row: &FileRow) -> Result<Vec<ChunkRef>> {
     match &row.manifest {
@@ -893,44 +1265,265 @@ fn rebuild_hash(keys: &Keys, fetch: &mut Fetcher, row: &FileRow) -> Result<Strin
     Ok(h.finalize().to_hex().to_string())
 }
 
-fn write_file(keys: &Keys, fetch: &mut Fetcher, row: &FileRow, dest: &Path) -> Result<()> {
-    let parent = dest
-        .parent()
-        .ok_or_else(|| Error::Message("no parent folder".into()))?;
-    std::fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!("{TMP_PREFIX}{}", crate::random_id()));
-    let result = (|| -> Result<()> {
-        let mut f = File::create(&tmp)?;
-        let mut h = blake3::Hasher::new();
-        for c in chunk_list(keys, fetch, row)? {
-            let plain = fetch.open(keys, &c)?;
-            h.update(&plain);
-            f.write_all(&plain)?;
+/// A file as this sync saw it on disk.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OnDisk {
+    size: u64,
+    mtime: i64,
+    exec: bool,
+}
+
+impl OnDisk {
+    fn of(path: &Path) -> Option<OnDisk> {
+        let m = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.is_file())?;
+        Some(OnDisk {
+            size: m.len(),
+            mtime: mtime_ns(&m),
+            exec: is_exec(&m),
+        })
+    }
+}
+
+/// Where a received file goes.
+enum Get {
+    /// Into its place. If a file was there when the sync looked, it is the one given; it goes
+    /// to the trash first.
+    Into(Option<OnDisk>),
+    /// Beside the file here, as a conflict copy.
+    Beside,
+}
+
+/// The folder's own trash, inside it so moving there is always a rename.
+pub const TRASH: &str = ".kosha-trash";
+
+/// How long an unused pack stays marked before a clean-up removes it (seconds): long enough
+/// for every running device to have seen the mark.
+pub const DROP_GRACE: u64 = 2 * 24 * 3600;
+
+/// Old versions and files deleted elsewhere are kept this long (seconds), here and in the index.
+pub const RETENTION: u64 = 30 * 24 * 3600;
+
+impl FolderRow {
+    /// A folder used once, one way, by `kosha push` and `kosha pull`.
+    fn one_way(root: &str, dir: &Path, mode: Mode) -> FolderRow {
+        FolderRow {
+            device: String::new(),
+            root: root.to_string(),
+            path: dir.to_string_lossy().into_owned(),
+            mode,
+            rules: Vec::new(),
+            paused: false,
         }
-        if h.finalize().to_hex().as_str() != row.hash {
-            return Err(Error::Integrity(format!(
-                "{} does not match its hash",
-                row.path
-            )));
+    }
+
+    /// True when nothing under `rel` can sync, so the scan need not go in.
+    fn all_off_under(&self, rel: &str) -> bool {
+        self.mode_for(rel) == Mode::Off
+            && !self.rules.iter().any(|r| {
+                let p = r.path.trim_matches('/');
+                r.mode != Mode::Off
+                    && p.strip_prefix(rel)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+}
+
+/// Every regular file in the folder, leaving out the trash, Kosha's temporary files (removed:
+/// they are left over from a sync that was cut short) and parts that are off. The flag is set
+/// when part of the folder could not be read, so missing files there are not deletions.
+fn scan(
+    dir: &Path,
+    folder: &FolderRow,
+    report: &mut SyncReport,
+    progress: Progress,
+) -> Result<(HashMap<String, OnDisk>, bool)> {
+    let mut out = HashMap::new();
+    let mut unreadable = false;
+    let walk = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if e.depth() == 1 && e.file_name() == TRASH {
+                return false;
+            }
+            !(e.file_type().is_dir()
+                && rel_path(dir, e.path()).is_some_and(|r| folder.all_off_under(&r)))
+        });
+    for entry in walk {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                unreadable = true;
+                report.skipped.push(format!("{e}"));
+                continue;
+            }
+        };
+        if entry.depth() == 0 || entry.file_type().is_dir() {
+            continue;
         }
-        set_exec(&f, row.exec)?;
-        f.set_modified(to_time(row.mtime_ns))?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    match result {
-        Ok(()) => {
-            std::fs::rename(&tmp, dest)?;
-            Ok(())
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(TMP_PREFIX))
+        {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
         }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
+        let Some(rel) = rel_path(dir, entry.path()) else {
+            report.skipped.push(format!(
+                "{} (name is not valid UTF-8)",
+                entry.path().display()
+            ));
+            unreadable = true;
+            continue;
+        };
+        if folder.mode_for(&rel) == Mode::Off {
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            if entry.file_type().is_symlink() {
+                report
+                    .skipped
+                    .push(format!("{rel} (link; links are not synced yet)"));
+            }
+            continue;
+        }
+        if !progress(&Event::File { path: &rel }) {
+            return Err(Error::Stopped);
+        }
+        match entry.metadata() {
+            Ok(m) => {
+                out.insert(
+                    rel,
+                    OnDisk {
+                        size: m.len(),
+                        mtime: mtime_ns(&m),
+                        exec: is_exec(&m),
+                    },
+                );
+            }
+            Err(e) => {
+                unreadable = true;
+                report.skipped.push(format!("{rel} ({e})"));
+            }
+        }
+    }
+    Ok((out, unreadable))
+}
+
+/// `YYYY-MM-DD HH.MM.SS` (UTC) for a time in seconds since 1970: the trash's folder names.
+fn stamp(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}.{:02}.{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Move `dir/rel` into `dir/.kosha-trash/<time>/rel`.
+fn to_trash(dir: &Path, rel: &str, now: u64) -> std::io::Result<()> {
+    let to = dir.join(TRASH).join(stamp(now)).join(rel);
+    if let Some(p) = to.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::rename(dir.join(rel), to)
+}
+
+/// Empty the trash of anything older than the retention window.
+fn purge_trash(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir.join(TRASH)) else {
+        return;
+    };
+    let cutoff = SystemTime::now() - Duration::from_secs(RETENTION);
+    for e in entries.filter_map(|e| e.ok()) {
+        if e.metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < cutoff)
+        {
+            let _ = std::fs::remove_dir_all(e.path());
         }
     }
 }
 
-/// Reads sealed chunks, fetching whole packs when much of a pack is wanted and ranges otherwise.
+/// Remove folders left empty by moving `file` away, up to (not including) `dir`.
+fn remove_empty_parents(dir: &Path, file: &Path) {
+    let mut p = file.parent();
+    while let Some(d) = p {
+        if d == dir || !d.starts_with(dir) || std::fs::remove_dir(d).is_err() {
+            break;
+        }
+        p = d.parent();
+    }
+}
+
+/// Fetch a file's chunks into `tmp`, check its hash, and give it the file's time and exec bit.
+fn fetch_to(keys: &Keys, fetch: &mut Fetcher, row: &FileRow, tmp: &Path) -> Result<()> {
+    let mut f = File::create(tmp)?;
+    let mut h = blake3::Hasher::new();
+    for c in chunk_list(keys, fetch, row)? {
+        let plain = fetch.open(keys, &c)?;
+        h.update(&plain);
+        f.write_all(&plain)?;
+    }
+    if h.finalize().to_hex().as_str() != row.hash {
+        return Err(Error::Integrity(format!(
+            "{} does not match its hash",
+            row.path
+        )));
+    }
+    finish(&f, row)
+}
+
+/// Copy a file already here into `tmp`, checking it is still what `row` describes.
+fn copy_to(src: &Path, row: &FileRow, tmp: &Path) -> Result<()> {
+    let mut from = File::open(src)?;
+    let mut f = File::create(tmp)?;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = from.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        f.write_all(&buf[..n])?;
+    }
+    if h.finalize().to_hex().as_str() != row.hash {
+        let _ = std::fs::remove_file(tmp);
+        return Err(Error::Integrity(format!(
+            "{} changed while being copied",
+            src.display()
+        )));
+    }
+    finish(&f, row)
+}
+
+fn finish(f: &File, row: &FileRow) -> Result<()> {
+    set_exec(f, row.exec)?;
+    f.set_modified(to_time(row.mtime_ns))?;
+    f.sync_all()?;
+    Ok(())
+}
+
 struct Fetcher<'a> {
     td: &'a Teldrive,
     packs: &'a HashMap<String, PackRow>,
@@ -1009,7 +1602,7 @@ struct Pusher<'a> {
     waiting: Vec<(String, FileRow, Baseline)>,
     /// File rows whose chunks are all stored.
     ready: Vec<(String, FileRow, Baseline)>,
-    report: PushReport,
+    report: SyncReport,
 }
 
 impl Pusher<'_> {
@@ -1152,6 +1745,7 @@ impl Pusher<'_> {
             hash: meta.hash,
             device: self.device.to_string(),
             created: now_secs(),
+            dropped: None,
         };
         let rows: Vec<(String, FileRow)> = self
             .waiting

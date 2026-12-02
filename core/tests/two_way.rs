@@ -1,0 +1,492 @@
+//! Two devices syncing one folder both ways: edits, renames, deletions, conflicts, rules,
+//! held mass deletions, old versions, clean-up, and the background loop.
+//!
+//! Same needs as `round_trip.rs`:
+//! `cargo test -p kosha-core --test two_way -- --ignored --nocapture`.
+
+mod common;
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use common::*;
+use kosha_core::engine::{
+    DROP_GRACE, Event, Kosha, RETENTION, SyncOptions, SyncReport, TRASH, VerifyOptions,
+};
+use kosha_core::hub::{FolderRow, Mode, Rule};
+use kosha_core::run::{RunEvent, RunOptions};
+
+fn quiet() -> impl FnMut(&Event) -> bool {
+    |_| true
+}
+
+fn sync_with(k: &Kosha, opts: SyncOptions) -> SyncReport {
+    let f = k.my_folders().unwrap().remove(0);
+    let r = k.sync(&f, opts, &mut quiet()).unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    r
+}
+
+fn sync(k: &Kosha) -> SyncReport {
+    sync_with(k, SyncOptions::default())
+}
+
+/// The folder without Kosha's trash.
+fn files(dir: &Path) -> Vec<(String, String)> {
+    snapshot(dir)
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(&format!("{TRASH}/")))
+        .map(|(p, (h, _, _))| (p, h))
+        .collect()
+}
+
+/// Contents of every file in the folder's trash.
+fn trashed(dir: &Path) -> Vec<Vec<u8>> {
+    walkdir::WalkDir::new(dir.join(TRASH))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect()
+}
+
+fn set_rules(k: &Kosha, rules: Vec<Rule>) {
+    let mut f = k.my_folders().unwrap().remove(0);
+    f.rules = rules;
+    k.set_folder(f).unwrap();
+}
+
+/// Kernel file times tick coarsely: wait so an edit gets a new time.
+fn tick() {
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+#[test]
+#[ignore]
+fn two_devices_sync_both_ways() {
+    let (td_url, td_key, script) = needs();
+    let server = start_server(&script);
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (da, db) = (tmp.path().join("tree-a"), tmp.path().join("tree-b"));
+    let a = device(&tmp.path().join("home-a"));
+    let b = device(&tmp.path().join("home-b"));
+    a.hub
+        .sign_up(&server.url, EMAIL, PASSWORD, &server.setup)
+        .unwrap();
+    b.hub.sign_in(&server.url, EMAIL, PASSWORD).unwrap();
+    a.connect(&td_url, &td_key).unwrap();
+    let root = format!("w{}", std::process::id());
+    for (k, d) in [(&a, &da), (&b, &db)] {
+        std::fs::create_dir_all(d).unwrap();
+        k.set_folder(FolderRow {
+            device: String::new(),
+            root: root.clone(),
+            path: d.to_string_lossy().into_owned(),
+            mode: Mode::Both,
+            rules: Vec::new(),
+            paused: false,
+        })
+        .unwrap();
+    }
+    b.hub.sync().unwrap();
+    assert_eq!(
+        b.all_folders().unwrap().len(),
+        2,
+        "each device sees both folders"
+    );
+
+    // New files on A reach B.
+    write(&da, "docs/a.txt", b"a1");
+    write(&da, "docs/b.txt", b"b1");
+    write(&da, "media/pic.bin", &noise(3 << 20, 5));
+    for i in 0..25 {
+        write(
+            &da,
+            &format!("many/{i}.txt"),
+            format!("file {i}").as_bytes(),
+        );
+    }
+    assert_eq!(sync(&a).sent_new, 28);
+    assert_eq!(sync(&b).received, 28);
+    assert_eq!(files(&da), files(&db));
+    let r = sync(&a);
+    assert_eq!(
+        (r.sent_new, r.received, r.same),
+        (0, 0, 28),
+        "nothing to do: {r:?}"
+    );
+
+    // An edit on B reaches A; A's old copy goes to its trash and stays in Kosha's history.
+    tick();
+    write(&db, "docs/a.txt", b"a2 from B");
+    assert_eq!(sync(&b).sent_changed, 1);
+    let r = sync(&a);
+    assert_eq!(r.received, 1, "{r:?}");
+    assert_eq!(std::fs::read(da.join("docs/a.txt")).unwrap(), b"a2 from B");
+    assert_eq!(trashed(&da), vec![b"a1".to_vec()]);
+    let h = a.history(&root, "docs/a.txt").unwrap();
+    assert_eq!(h.len(), 2, "{h:?}");
+    let back = tmp.path().join("a-old.txt");
+    a.restore(&h[1], &back).unwrap();
+    assert_eq!(std::fs::read(&back).unwrap(), b"a1");
+    assert!(a.restore(&h[1], &back).is_err(), "restore never overwrites");
+
+    // A rename on A: nothing is uploaded again, and B copies the file it already has.
+    std::fs::create_dir_all(da.join("archive")).unwrap();
+    std::fs::rename(da.join("media/pic.bin"), da.join("archive/pic.bin")).unwrap();
+    let r = sync(&a);
+    assert_eq!((r.sent_new, r.sent_deleted), (1, 1), "{r:?}");
+    assert!(
+        r.bytes_sent < (64 << 10),
+        "the moved file's chunks are already stored: {r:?}"
+    );
+    let r = sync(&b);
+    assert_eq!((r.received, r.copied_here, r.trashed), (1, 1, 1), "{r:?}");
+    assert!(r.bytes_fetched < (64 << 10), "{r:?}");
+    assert!(!db.join("media").exists(), "the emptied folder is removed");
+    assert_eq!(files(&da), files(&db));
+
+    // A deletion on B: A's copy goes to its trash.
+    std::fs::remove_file(db.join("docs/b.txt")).unwrap();
+    assert_eq!(sync(&b).sent_deleted, 1);
+    assert_eq!(sync(&a).trashed, 1);
+    assert!(!da.join("docs/b.txt").exists());
+    assert!(trashed(&da).contains(&b"b1".to_vec()));
+
+    // Both edit one file: B keeps its own and A's goes beside it; then both devices agree.
+    tick();
+    write(&da, "docs/a.txt", b"a3 from A");
+    sync(&a);
+    write(&db, "docs/a.txt", b"a3 from B, longer");
+    let r = sync(&b);
+    assert_eq!((r.conflicts.len(), r.sent_changed), (1, 1), "{r:?}");
+    assert_eq!(
+        std::fs::read(db.join("docs/a.txt")).unwrap(),
+        b"a3 from B, longer"
+    );
+    // The copy is a new file here, sent on the next sync (the watcher starts it in `run`).
+    assert_eq!(sync(&b).sent_new, 1);
+    let r = sync(&a);
+    assert_eq!(r.received, 2, "B's version and the copy of A's: {r:?}");
+    assert_eq!(files(&da), files(&db));
+    let copy: Vec<_> = files(&da)
+        .into_iter()
+        .filter(|(p, _)| p.contains("kosha-conflict"))
+        .collect();
+    assert_eq!(copy.len(), 1);
+    assert_eq!(std::fs::read(da.join(&copy[0].0)).unwrap(), b"a3 from A");
+    let r = sync(&b);
+    assert_eq!(
+        (r.sent_new, r.sent_changed, r.received, r.conflicts.len()),
+        (0, 0, 0, 0),
+        "settled: {r:?}"
+    );
+
+    // Rules on B: `private` stays here, `inbox` only comes in.
+    set_rules(
+        &b,
+        vec![
+            Rule {
+                path: "private".into(),
+                mode: Mode::Off,
+            },
+            Rule {
+                path: "inbox".into(),
+                mode: Mode::Receive,
+            },
+        ],
+    );
+    write(&db, "private/secret.txt", b"mine");
+    write(&db, "inbox/from-b.txt", b"not sent");
+    write(&da, "inbox/from-a.txt", b"comes in");
+    write(&da, "private/from-a.txt", b"not taken");
+    sync(&a);
+    let r = sync(&b);
+    assert_eq!((r.sent_new, r.received), (0, 1), "{r:?}");
+    assert_eq!(
+        std::fs::read(db.join("inbox/from-a.txt")).unwrap(),
+        b"comes in"
+    );
+    assert!(!db.join("private/from-a.txt").exists());
+    sync(&a);
+    assert!(!da.join("private/secret.txt").exists() && !da.join("inbox/from-b.txt").exists());
+    set_rules(&b, Vec::new());
+    // B drops its private file (never sent) and, with the rules gone, takes A's.
+    std::fs::remove_dir_all(db.join("private")).unwrap();
+    assert_eq!(sync(&b).received, 1);
+
+    // A wiped folder is held on the way out, and again on the way in.
+    std::fs::remove_dir_all(da.join("many")).unwrap();
+    let r = sync(&a);
+    assert_eq!((r.held_deletes, r.sent_deleted), (25, 0), "{r:?}");
+    let r = sync_with(
+        &a,
+        SyncOptions {
+            allow_mass_delete: true,
+        },
+    );
+    assert_eq!(r.sent_deleted, 25, "{r:?}");
+    let r = sync(&b);
+    assert_eq!((r.held_deletes, r.trashed), (25, 0), "{r:?}");
+    assert!(db.join("many/0.txt").exists());
+    let r = sync_with(
+        &b,
+        SyncOptions {
+            allow_mass_delete: true,
+        },
+    );
+    assert_eq!(r.trashed, 25, "{r:?}");
+    assert_eq!(files(&da), files(&db));
+
+    // Clean-up keeps everything younger than the retention window.
+    let c = a.clean().unwrap();
+    assert_eq!(
+        (c.versions_dropped, c.deletions_dropped, c.packs_dropped),
+        (0, 0, 0),
+        "{c:?}"
+    );
+    let v = b
+        .verify(
+            VerifyOptions {
+                deep: true,
+                sample: None,
+            },
+            &mut quiet(),
+        )
+        .unwrap();
+    assert!(v.packs_bad.is_empty() && v.files_bad.is_empty(), "{v:?}");
+
+    // The background loop on A picks up a change by itself; B's loop brings it in.
+    let stop = AtomicBool::new(false);
+    let opts = RunOptions {
+        poll: Duration::from_secs(1),
+        quiet: Duration::from_millis(300),
+        rescan: Duration::from_secs(60),
+    };
+    std::thread::scope(|s| {
+        for k in [&a, &b] {
+            let stop = &stop;
+            s.spawn(move || {
+                k.run(stop, opts, &mut |e| {
+                    if let RunEvent::Failed { root, error } = e {
+                        eprintln!("run: {root}: {error}");
+                    }
+                })
+                .unwrap()
+            });
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        write(&da, "live/new.txt", b"written while running");
+        let t = Instant::now();
+        while !db.join("live/new.txt").exists() && t.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(
+        std::fs::read(db.join("live/new.txt")).unwrap(),
+        b"written while running"
+    );
+    assert_eq!(files(&da), files(&db));
+
+    // Past the retention window, old versions and deletions go; unused packs are marked first
+    // and removed only by a later clean-up. Everything live still comes down intact.
+    let later = kosha_core::now_secs() + RETENTION + 1;
+    let c = a.clean_at(later).unwrap();
+    assert!(
+        c.versions_dropped >= 3 && c.deletions_dropped >= 27,
+        "{c:?}"
+    );
+    assert!(c.packs_marked >= 1 && c.packs_dropped == 0, "{c:?}");
+    assert_eq!(a.history(&root, "docs/a.txt").unwrap().len(), 1);
+    let c = b.clean_at(later + DROP_GRACE).unwrap();
+    assert!(
+        c.packs_dropped >= 1 && c.packs_kept == 0 && c.bytes_freed > 0,
+        "{c:?}"
+    );
+    let v = b
+        .verify(
+            VerifyOptions {
+                deep: true,
+                sample: None,
+            },
+            &mut quiet(),
+        )
+        .unwrap();
+    assert!(v.packs_bad.is_empty() && v.files_bad.is_empty(), "{v:?}");
+    let dc = tmp.path().join("tree-c");
+    let r = b.pull(&root, &dc, &mut quiet()).unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    assert_eq!(
+        files(&dc),
+        files(&da),
+        "a fresh copy from what is left matches"
+    );
+    drop(server);
+}
+
+/// A small seeded random source (xorshift), so a failing soak can be replayed.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+}
+
+/// One random change in `dir`: a new file, an edit, a deletion or a rename. Names come from a
+/// small set both devices share, so they often collide. Returns the hash of what it wrote.
+fn random_change(rng: &mut Rng, dir: &Path, tag: &str, n: usize) -> String {
+    let have: Vec<String> = files(dir).into_iter().map(|(p, _)| p).collect();
+    let body = format!("{tag} change {n} {}", "x".repeat(rng.below(200)));
+    match (rng.below(4), have.is_empty()) {
+        (0, _) | (_, true) => {
+            let name = format!("d{}/f{}.txt", rng.below(3), rng.below(8));
+            write(dir, &name, body.as_bytes());
+        }
+        (1, false) => write(dir, &have[rng.below(have.len())], body.as_bytes()),
+        (2, false) => std::fs::remove_file(dir.join(&have[rng.below(have.len())])).unwrap(),
+        _ => {
+            let from = &have[rng.below(have.len())];
+            let to = dir.join(format!("d{}/m{}.txt", rng.below(3), rng.below(8)));
+            if !to.exists() {
+                std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+                std::fs::rename(dir.join(from), to).unwrap();
+            }
+        }
+    }
+    blake3::hash(body.as_bytes()).to_hex().to_string()
+}
+
+/// Everything findable for a folder: its files, its trash.
+fn all_contents(dir: &Path) -> std::collections::HashSet<String> {
+    snapshot(dir).into_values().map(|(h, _, _)| h).collect()
+}
+
+/// Random edits, renames, deletions and conflicts on two devices, synced in random order.
+/// Nothing a device held when it synced may be lost (it stays in a folder, a trash, or
+/// Kosha's history), and no file may hold anything nobody wrote. `KOSHA_SOAK_ROUNDS` and
+/// `KOSHA_SOAK_SEED` make it longer or replay one run.
+#[test]
+#[ignore]
+fn two_devices_random_soak() {
+    let rounds: usize = std::env::var("KOSHA_SOAK_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(40);
+    let seed: u64 = std::env::var("KOSHA_SOAK_SEED")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(kosha_core::now_secs);
+    eprintln!("soak: {rounds} rounds, KOSHA_SOAK_SEED={seed}");
+    let mut rng = Rng(seed | 1);
+    let (td_url, td_key, script) = needs();
+    let server = start_server(&script);
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (da, db) = (tmp.path().join("tree-a"), tmp.path().join("tree-b"));
+    let a = device(&tmp.path().join("home-a"));
+    let b = device(&tmp.path().join("home-b"));
+    a.hub
+        .sign_up(&server.url, EMAIL, PASSWORD, &server.setup)
+        .unwrap();
+    b.hub.sign_in(&server.url, EMAIL, PASSWORD).unwrap();
+    a.connect(&td_url, &td_key).unwrap();
+    let root = format!("s{}", std::process::id());
+    for (k, d) in [(&a, &da), (&b, &db)] {
+        std::fs::create_dir_all(d).unwrap();
+        k.set_folder(FolderRow {
+            device: String::new(),
+            root: root.clone(),
+            path: d.to_string_lossy().into_owned(),
+            mode: Mode::Both,
+            rules: Vec::new(),
+            paused: false,
+        })
+        .unwrap();
+    }
+    let devices = [(&a, &da, "A"), (&b, &db, "B")];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut written: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut conflicts = 0;
+    let mut n = 0;
+    for _ in 0..rounds {
+        tick();
+        for (_, dir, tag) in devices {
+            for _ in 0..rng.below(4) {
+                n += 1;
+                written.insert(random_change(&mut rng, dir, tag, n));
+            }
+        }
+        // Now and then both edit the same file before either syncs.
+        let shared: Vec<String> = files(&da)
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| db.join(p).is_file())
+            .collect();
+        if !shared.is_empty() && rng.below(4) == 0 {
+            let p = &shared[rng.below(shared.len())];
+            for (_, dir, tag) in devices {
+                n += 1;
+                let body = format!("{tag} both edit {n}");
+                write(dir, p, body.as_bytes());
+                written.insert(blake3::hash(body.as_bytes()).to_hex().to_string());
+            }
+        }
+        let first = rng.below(2);
+        for i in [first, 1 - first] {
+            let (k, dir, _) = devices[i];
+            seen.extend(files(dir).into_iter().map(|(_, h)| h));
+            let r = sync(k);
+            assert_eq!(r.held_deletes, 0, "{r:?}");
+            conflicts += r.conflicts.len();
+        }
+    }
+    // Settle: conflict copies made in the last round still have to travel.
+    for _ in 0..4 {
+        let (ra, rb) = (sync(&a), sync(&b));
+        let moved =
+            |r: &SyncReport| r.sent_new + r.sent_changed + r.sent_deleted + r.received + r.trashed;
+        if moved(&ra) + moved(&rb) == 0 {
+            break;
+        }
+    }
+    assert_eq!(files(&da), files(&db), "both devices end the same");
+
+    let mut kept = all_contents(&da);
+    kept.extend(all_contents(&db));
+    kept.extend(a.hub.files().unwrap().into_values().map(|r| r.hash));
+    kept.extend(a.hub.versions().unwrap().into_values().map(|v| v.file.hash));
+    let lost: Vec<_> = seen.iter().filter(|h| !kept.contains(*h)).collect();
+    assert!(
+        lost.is_empty(),
+        "{} contents lost (seed {seed})",
+        lost.len()
+    );
+    let strange = kept.iter().filter(|h| !written.contains(*h)).count();
+    assert_eq!(
+        strange, 0,
+        "a file holds something nobody wrote (seed {seed})"
+    );
+    let v = a
+        .verify(
+            VerifyOptions {
+                deep: true,
+                sample: None,
+            },
+            &mut quiet(),
+        )
+        .unwrap();
+    assert!(v.packs_bad.is_empty() && v.files_bad.is_empty(), "{v:?}");
+    eprintln!(
+        "soak: {n} changes, {conflicts} conflicts, {} contents kept, none lost",
+        seen.len()
+    );
+    drop(server);
+}

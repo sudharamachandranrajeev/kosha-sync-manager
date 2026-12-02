@@ -13,6 +13,7 @@ pub mod engine;
 pub mod hub;
 pub mod local;
 pub mod pack;
+pub mod run;
 pub mod teldrive;
 
 use std::path::PathBuf;
@@ -89,7 +90,7 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     s
 }
 
-pub(crate) fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -8,6 +8,10 @@
 //! - `kosha_packs`: one row per pack: its teldrive file id, size and BLAKE3.
 //! - `kosha_settings`: the storage server's address and API key, so a new device signed in to
 //!   Brahma never has to see a Telegram code.
+//! - `kosha_folders`: which folder each device syncs, where it is on that device, and which way
+//!   each part of it goes. Any device can change any device's choices.
+//! - `kosha_versions`: earlier versions of files, kept for the retention window so they can be
+//!   restored. Each holds a copy of the file row it replaced.
 //!
 //! The CLI and the app share one `brahma.db`. Every operation takes a file lock and opens the
 //! store afresh (the same pattern as Setu).
@@ -28,6 +32,8 @@ use crate::{Error, Result};
 pub const FILES: &str = "kosha_files";
 pub const PACKS: &str = "kosha_packs";
 pub const SETTINGS: &str = "kosha_settings";
+pub const FOLDERS: &str = "kosha_folders";
+pub const VERSIONS: &str = "kosha_versions";
 const STORAGE_ROW: &str = "storage";
 /// Prefix of Kosha's secrets in the keyring.
 const APP: &str = "kosha";
@@ -67,6 +73,87 @@ pub struct PackRow {
     pub hash: String,
     pub device: String,
     pub created: u64,
+    /// Set by a clean-up that found nothing using this pack. Devices stop reusing its chunks
+    /// from then on, and a later clean-up removes it if it is still unused (or clears this if
+    /// a file started using it in the meantime).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped: Option<u64>,
+}
+
+/// Which way changes go for a part of a folder, seen from one device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Send changes made here and take changes made elsewhere.
+    #[default]
+    Both,
+    /// Only send changes made here.
+    Send,
+    /// Only take changes made elsewhere.
+    Receive,
+    /// Leave this part alone.
+    Off,
+}
+
+impl Mode {
+    pub fn sends(self) -> bool {
+        matches!(self, Mode::Both | Mode::Send)
+    }
+    pub fn receives(self) -> bool {
+        matches!(self, Mode::Both | Mode::Receive)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rule {
+    /// A path inside the folder, `/`-separated: the rule covers it and everything under it.
+    pub path: String,
+    pub mode: Mode,
+}
+
+/// One folder on one device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderRow {
+    pub device: String,
+    /// The folder's name in Kosha, the same on every device.
+    pub root: String,
+    /// Where it is on that device.
+    pub path: String,
+    /// The way changes go, unless a rule says otherwise.
+    #[serde(default)]
+    pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+impl FolderRow {
+    /// The mode for `path`: the rule for the longest matching path, else the folder's mode.
+    pub fn mode_for(&self, path: &str) -> Mode {
+        self.rules
+            .iter()
+            .filter(|r| {
+                let p = r.path.trim_matches('/');
+                p.is_empty()
+                    || path == p
+                    || path
+                        .strip_prefix(p)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|r| r.path.trim_matches('/').len())
+            .map_or(self.mode, |r| r.mode)
+    }
+}
+
+/// An earlier version of a file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionRow {
+    pub file: FileRow,
+    /// When it stopped being the current version (seconds since 1970).
+    pub replaced: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -196,8 +283,11 @@ fn with_store<T>(dir: &Path, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Res
     lock.lock()?;
     let conn = rusqlite::Connection::open(dir.join("brahma.db"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
-    let mut store =
-        SyncStore::open(conn, Tables::new(&[], &[FILES, PACKS, SETTINGS])).map_err(err)?;
+    let mut store = SyncStore::open(
+        conn,
+        Tables::new(&[], &[FILES, PACKS, SETTINGS, FOLDERS, VERSIONS]),
+    )
+    .map_err(err)?;
     let out = f(&mut store);
     drop(store);
     drop(lock);
@@ -370,6 +460,38 @@ impl Hub {
             Ok(())
         })
     }
+
+    pub fn folders(&self) -> Result<HashMap<String, FolderRow>> {
+        self.with_store(|s| all(s, FOLDERS))
+    }
+
+    pub fn set_folder(&self, id: &str, row: &FolderRow) -> Result<()> {
+        self.with_store(|s| put(s, FOLDERS, id, row))
+    }
+
+    pub fn versions(&self) -> Result<HashMap<String, VersionRow>> {
+        self.with_store(|s| all(s, VERSIONS))
+    }
+
+    pub fn add_versions(&self, rows: &[VersionRow]) -> Result<()> {
+        self.with_store(|s| {
+            for r in rows {
+                put(s, VERSIONS, &crate::random_id(), r)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Delete rows for good. Their contents are cleared first, so the tombstones are small.
+    pub fn remove(&self, table: &str, ids: &[String]) -> Result<()> {
+        self.with_store(|s| {
+            for id in ids {
+                s.put(table, id, Map::new()).map_err(err)?;
+                s.remove(table, id).map_err(err)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +510,7 @@ mod tests {
             hash: "h".into(),
             device: "d".into(),
             created: 1,
+            dropped: None,
         };
         let f = FileRow {
             root: "work".into(),
@@ -407,7 +530,33 @@ mod tests {
         assert_eq!(hub.packs().unwrap()["p1"], p);
         assert_eq!(hub.files().unwrap()["f1"], f);
         assert!(hub.has_pack("p1").unwrap());
-        assert_eq!(hub.pending().unwrap(), 2);
+
+        let folder = FolderRow {
+            device: "d".into(),
+            root: "work".into(),
+            path: "/w".into(),
+            mode: Mode::Both,
+            rules: vec![
+                Rule {
+                    path: "build".into(),
+                    mode: Mode::Off,
+                },
+                Rule {
+                    path: "build/keep".into(),
+                    mode: Mode::Send,
+                },
+            ],
+            paused: false,
+        };
+        assert_eq!(folder.mode_for("src/a.rs"), Mode::Both);
+        assert_eq!(folder.mode_for("build"), Mode::Off);
+        assert_eq!(folder.mode_for("build/x.o"), Mode::Off);
+        assert_eq!(folder.mode_for("build/keep/a"), Mode::Send);
+        assert_eq!(folder.mode_for("builder/a"), Mode::Both);
+        hub.set_folder("f", &folder).unwrap();
+        hub.remove(PACKS, &["p1".into()]).unwrap();
+        assert!(!hub.has_pack("p1").unwrap());
+        assert_eq!(hub.folders().unwrap()["f"], folder);
         let row = serde_json::to_string(&f).unwrap();
         assert!(row.len() < 400, "a small file's row stays small: {row}");
     }

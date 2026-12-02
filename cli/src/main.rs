@@ -3,23 +3,43 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use kosha_core::Error;
-use kosha_core::engine::{Event, Kosha, PushOptions, VerifyOptions};
+use kosha_core::engine::{Event, Kosha, SyncOptions, SyncReport, VerifyOptions};
+use kosha_core::hub::{FolderRow, Mode, Rule};
+use kosha_core::run::{RunEvent, RunOptions};
 
 const HELP: &str =
     "kosha — sync folders through your own server, with Telegram holding the encrypted bytes
 
-Usage:
+Account and storage:
   kosha signin <brahma-server> <email>   sign in to your Brahma account (asks for the password)
   kosha unlock                           enter your recovery key after a password reset
   kosha signout
   kosha connect <storage-url>            save the storage server (asks for its API key)
   kosha status
-  kosha push <name> <folder> [--allow-mass-delete]
-  kosha pull <name> <folder>
+
+Folders on this device:
+  kosha folder add <name> <path> [both|send|receive]
+  kosha folder rule <name> <path-in-folder> both|send|receive|off
+  kosha folder unrule <name> <path-in-folder>
+  kosha folder pause <name> | resume <name> | remove <name>
+  kosha folder list                      every device's folders
+  kosha sync [<name>] [--allow-mass-delete]   sync now (all folders, or one)
+  kosha run                              keep syncing: watch for changes until stopped
+
+One-off copies:
+  kosha push <name> <folder> [--allow-mass-delete]   send a folder, one way
+  kosha pull <name> <folder>                         bring a folder down, one way
+
+Old versions and upkeep:
+  kosha history <name> <path-in-folder>  list a file's versions
+  kosha restore <name> <path-in-folder> <n> <save-as>   save version n (from history)
+  kosha clean                            forget versions older than 30 days, free their space
   kosha verify [--deep] [--sample N]
 
+Files deleted or replaced by a sync are moved to the folder's .kosha-trash for 30 days.
 The password, recovery key and API key can also come from KOSHA_PASSWORD,
 KOSHA_RECOVERY_KEY and KOSHA_API_KEY. KOSHA_HOME moves Kosha's state folder.";
 
@@ -91,6 +111,210 @@ fn list(title: &str, items: &[String]) {
     }
 }
 
+/// One line saying what a sync did, or nothing if it did nothing.
+fn summary(r: &SyncReport) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut add = |n: u64, what: &str| {
+        if n > 0 {
+            parts.push(format!("{n} {what}"));
+        }
+    };
+    add(r.sent_new, "new sent");
+    add(r.sent_changed, "changed sent");
+    add(r.sent_deleted, "deletions sent");
+    add(r.received, "received");
+    add(r.trashed, "moved to .kosha-trash");
+    add(r.conflicts.len() as u64, "conflicts");
+    add(r.failed.len() as u64, "FAILED");
+    if parts.is_empty() && r.held_reason.is_none() {
+        return None;
+    }
+    if r.bytes_sent + r.bytes_fetched > 0 {
+        parts.push(format!(
+            "{} up, {} down",
+            size(r.bytes_sent),
+            size(r.bytes_fetched)
+        ));
+    }
+    Some(parts.join(", "))
+}
+
+fn report(name: &str, r: &SyncReport) {
+    println!(
+        "{name}: {}",
+        summary(r).unwrap_or_else(|| format!("in step ({} files)", r.same))
+    );
+    if let Some(why) = &r.held_reason {
+        println!(
+            "Held {} deletions: {why}. Check the folder; run with --allow-mass-delete to carry them out.",
+            r.held_deletes
+        );
+    }
+    list("Conflicts (both versions kept)", &r.conflicts);
+    list("Skipped", &r.skipped);
+    list("FAILED", &r.failed);
+}
+
+fn mode(s: &str) -> Result<Mode, Error> {
+    match s {
+        "both" => Ok(Mode::Both),
+        "send" => Ok(Mode::Send),
+        "receive" => Ok(Mode::Receive),
+        "off" => Ok(Mode::Off),
+        _ => Err(Error::Message(format!(
+            "'{s}' is not one of both, send, receive, off"
+        ))),
+    }
+}
+
+fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::Both => "both ways",
+        Mode::Send => "send only",
+        Mode::Receive => "receive only",
+        Mode::Off => "off",
+    }
+}
+
+fn my_folder(kosha: &Kosha, name: &str) -> Result<FolderRow, Error> {
+    kosha
+        .my_folders()?
+        .into_iter()
+        .find(|f| f.root == name)
+        .ok_or_else(|| {
+            Error::Message(format!(
+                "no folder '{name}' on this device (see `kosha folder list`)"
+            ))
+        })
+}
+
+fn when(secs: u64) -> String {
+    let ago = kosha_core::now_secs().saturating_sub(secs);
+    match ago {
+        0..3600 => format!("{} min ago", ago / 60),
+        3600..86400 => format!("{} h ago", ago / 3600),
+        _ => format!("{} days ago", ago / 86400),
+    }
+}
+
+fn short(device: &str) -> &str {
+    &device[..device.len().min(8)]
+}
+
+fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
+    if kosha.hub.account().is_none() {
+        return Err(Error::Message(
+            "not signed in. Run `kosha signin <server> <email>` first.".into(),
+        ));
+    }
+    let arg = |i: usize| -> Result<&str, Error> {
+        plain
+            .get(i)
+            .map(|s| s.as_str())
+            .ok_or_else(|| Error::Message(format!("missing arguments\n\n{HELP}")))
+    };
+    match arg(0)? {
+        "add" => {
+            let path = std::path::absolute(arg(2)?)?;
+            let m = plain
+                .get(3)
+                .map(|s| mode(s))
+                .transpose()?
+                .unwrap_or(Mode::Both);
+            if m == Mode::Off {
+                return Err(Error::Message(
+                    "a folder is both, send or receive; pause it to stop it".into(),
+                ));
+            }
+            kosha.set_folder(FolderRow {
+                device: String::new(),
+                root: arg(1)?.to_string(),
+                path: path.to_string_lossy().into_owned(),
+                mode: m,
+                rules: Vec::new(),
+                paused: false,
+            })?;
+            println!(
+                "Added '{}' at {} ({}). `kosha sync` or `kosha run` to start.",
+                arg(1)?,
+                path.display(),
+                mode_name(m)
+            );
+        }
+        "rule" | "unrule" => {
+            let mut f = my_folder(kosha, arg(1)?)?;
+            let p = arg(2)?.trim_matches('/').to_string();
+            f.rules.retain(|r| r.path.trim_matches('/') != p);
+            if arg(0)? == "rule" {
+                f.rules.push(Rule {
+                    path: p.clone(),
+                    mode: mode(arg(3)?)?,
+                });
+            }
+            f.rules.sort_by(|a, b| a.path.cmp(&b.path));
+            let now = f.mode_for(&p);
+            kosha.set_folder(f)?;
+            println!("Saved. '{p}' is now {}.", mode_name(now));
+        }
+        "pause" | "resume" => {
+            let mut f = my_folder(kosha, arg(1)?)?;
+            f.paused = arg(0)? == "pause";
+            kosha.set_folder(f)?;
+            println!(
+                "{} '{}'.",
+                if arg(0)? == "pause" {
+                    "Paused"
+                } else {
+                    "Resumed"
+                },
+                arg(1)?
+            );
+        }
+        "remove" => {
+            my_folder(kosha, arg(1)?)?;
+            kosha.remove_folder("", arg(1)?)?;
+            println!(
+                "'{}' no longer syncs on this device. Its files stay where they are.",
+                arg(1)?
+            );
+        }
+        "list" => {
+            let _ = kosha.hub.sync();
+            let me = kosha.hub.device_id()?;
+            let mut all: Vec<FolderRow> = kosha.all_folders()?.into_values().collect();
+            all.sort_by(|a, b| {
+                (a.root.as_str(), a.device != me).cmp(&(b.root.as_str(), b.device != me))
+            });
+            if all.is_empty() {
+                println!("No folders yet. Add one with `kosha folder add <name> <path>`.");
+            }
+            for f in all {
+                let who = if f.device == me {
+                    "this device".to_string()
+                } else {
+                    format!("device {}", short(&f.device))
+                };
+                let paused = if f.paused { ", paused" } else { "" };
+                println!(
+                    "{} on {who}: {} ({}{paused})",
+                    f.root,
+                    f.path,
+                    mode_name(f.mode)
+                );
+                for r in &f.rules {
+                    println!("    {}: {}", r.path, mode_name(r.mode));
+                }
+            }
+        }
+        other => {
+            return Err(Error::Message(format!(
+                "unknown folder command '{other}'\n\n{HELP}"
+            )));
+        }
+    }
+    Ok(true)
+}
+
 fn run(args: &[String]) -> Result<bool, Error> {
     let kosha = Kosha::open(&kosha_core::default_home());
     let flag = |f: &str| args.iter().any(|a| a == f);
@@ -105,6 +329,9 @@ fn run(args: &[String]) -> Result<bool, Error> {
         } else {
             Ok(())
         }
+    };
+    let opts = SyncOptions {
+        allow_mass_delete: flag("--allow-mass-delete"),
     };
     match args.first().map(String::as_str) {
         Some("signin") => {
@@ -153,61 +380,147 @@ fn run(args: &[String]) -> Result<bool, Error> {
                 Some(s) => println!("Storage: {}", s.url),
                 None => println!("Storage: not set. Run `kosha connect <url>` on one device."),
             }
+            let mine = kosha.my_folders()?;
             for (name, files, bytes) in kosha.folders()? {
-                println!("  {name}: {files} files, {}", size(bytes));
+                let here = mine
+                    .iter()
+                    .find(|f| f.root == name)
+                    .map(|f| format!(" — here at {}", f.path))
+                    .unwrap_or_default();
+                println!("  {name}: {files} files, {}{here}", size(bytes));
             }
             let pending = kosha.hub.pending()?;
             if pending > 0 {
                 println!("{pending} index changes not yet on the Brahma server.");
             }
         }
-        Some("push") => {
-            need(2)?;
-            let opts = PushOptions {
-                allow_mass_delete: flag("--allow-mass-delete"),
-            };
-            let mut p = printer(true);
-            let r = kosha.push(plain[0], &PathBuf::from(plain[1]), opts, &mut p)?;
-            println!(
-                "Pushed '{}': {} new, {} changed, {} unchanged, {} deleted; {} packs, {} sent, {} read.",
-                plain[0],
-                r.new,
-                r.changed,
-                r.same,
-                r.deleted,
-                r.packs,
-                size(r.bytes_sent),
-                size(r.bytes_read)
-            );
-            if let Some(why) = &r.held_reason {
+        Some("folder") => return folder_cmd(&kosha, &plain),
+        Some("sync") => {
+            let mut folders = kosha.my_folders()?;
+            if let Some(name) = plain.first() {
+                folders.retain(|f| &f.root == *name);
+                if folders.is_empty() {
+                    return Err(Error::Message(format!("no folder '{name}' on this device")));
+                }
+            } else {
+                folders.retain(|f| !f.paused);
+            }
+            if folders.is_empty() {
                 println!(
-                    "Held {} deletions: {why}. Check the folder; push with --allow-mass-delete to send them.",
-                    r.held_deletes
+                    "No folders on this device yet. Add one with `kosha folder add <name> <path>`."
                 );
             }
-            list("Skipped", &r.skipped);
+            let mut ok = true;
+            for f in folders {
+                let mut p = printer(true);
+                match kosha.sync(&f, opts, &mut p) {
+                    Ok(r) => {
+                        ok &= r.failed.is_empty();
+                        report(&f.root, &r);
+                    }
+                    Err(e) => {
+                        ok = false;
+                        println!("{}: {e}", f.root);
+                    }
+                }
+            }
+            return Ok(ok);
+        }
+        Some("run") => {
+            println!("Kosha is syncing this device's folders. Stop with Ctrl+C.");
+            let stop = AtomicBool::new(false);
+            kosha.run(&stop, RunOptions::default(), &mut |e| match e {
+                RunEvent::Synced { root, report: r } => {
+                    if let Some(s) = summary(r) {
+                        println!("{root}: {s}");
+                        for c in &r.conflicts {
+                            println!("  conflict: {c}");
+                        }
+                        for f in &r.failed {
+                            println!("  FAILED: {f}");
+                        }
+                    }
+                }
+                RunEvent::Failed { root: "", error } => println!("{error}"),
+                RunEvent::Failed { root, error } => println!("{root}: {error}"),
+                RunEvent::Cleaned(r)
+                    if r.packs_dropped + r.versions_dropped + r.deletions_dropped > 0 =>
+                {
+                    println!(
+                        "Cleaned up: {} old versions, {} packs ({} freed).",
+                        r.versions_dropped,
+                        r.packs_dropped,
+                        size(r.bytes_freed)
+                    )
+                }
+                RunEvent::Checked(r) if !r.packs_bad.is_empty() => println!(
+                    "Weekly check: {} DAMAGED packs: {:?}. Run `kosha verify --deep`.",
+                    r.packs_bad.len(),
+                    r.packs_bad
+                ),
+                _ => {}
+            })?;
+        }
+        Some("push") => {
+            need(2)?;
+            let mut p = printer(true);
+            let r = kosha.push(plain[0], &PathBuf::from(plain[1]), opts, &mut p)?;
+            report(plain[0], &r);
+            return Ok(r.failed.is_empty());
         }
         Some("pull") => {
             need(2)?;
             let mut p = printer(false);
             let r = kosha.pull(plain[0], &PathBuf::from(plain[1]), &mut p)?;
-            println!(
-                "Pulled '{}': {} written, {} already here, {} fetched.",
-                plain[0],
-                r.pulled,
-                r.same,
-                size(r.bytes_fetched)
-            );
-            if r.deleted_elsewhere > 0 {
+            report(plain[0], &r);
+            return Ok(r.failed.is_empty());
+        }
+        Some("history") => {
+            need(2)?;
+            let versions = kosha.history(plain[0], plain[1])?;
+            if versions.is_empty() {
+                println!("Kosha has no versions of {} in '{}'.", plain[1], plain[0]);
+            }
+            for (i, v) in versions.iter().enumerate() {
+                let state = match v.deleted {
+                    Some(t) => format!("deleted {}", when(t)),
+                    None if i == 0 => "current".to_string(),
+                    None => format!("saved {}", when(v.updated)),
+                };
                 println!(
-                    "{} files were deleted on another device and are kept here.",
-                    r.deleted_elsewhere
+                    "  {i}: {}, {state}, from device {}",
+                    size(v.size),
+                    short(&v.device)
                 );
             }
-            list("Conflicts (both versions kept)", &r.conflicts);
-            list("Skipped", &r.skipped);
-            list("FAILED", &r.failed);
-            return Ok(r.failed.is_empty());
+        }
+        Some("restore") => {
+            need(4)?;
+            let versions = kosha.history(plain[0], plain[1])?;
+            let n: usize = plain[2]
+                .parse()
+                .map_err(|_| Error::Message(format!("'{}' is not a version number", plain[2])))?;
+            let v = versions
+                .get(n)
+                .ok_or_else(|| Error::Message(format!("there is no version {n}")))?;
+            kosha.restore(v, &PathBuf::from(plain[3]))?;
+            println!("Saved version {n} of {} as {}.", plain[1], plain[3]);
+        }
+        Some("clean") => {
+            let r = kosha.clean()?;
+            println!(
+                "Forgot {} old versions and {} old deletions; removed {} packs ({} freed).",
+                r.versions_dropped,
+                r.deletions_dropped,
+                r.packs_dropped,
+                size(r.bytes_freed)
+            );
+            if r.packs_marked > 0 {
+                println!(
+                    "{} unused packs are marked and go in a clean-up two or more days from now.",
+                    r.packs_marked
+                );
+            }
         }
         Some("verify") => {
             let sample = args
@@ -215,12 +528,12 @@ fn run(args: &[String]) -> Result<bool, Error> {
                 .position(|a| a == "--sample")
                 .and_then(|i| args.get(i + 1))
                 .and_then(|v| v.parse().ok());
-            let opts = VerifyOptions {
+            let vopts = VerifyOptions {
                 deep: flag("--deep"),
                 sample,
             };
             let mut p = printer(false);
-            let r = kosha.verify(opts, &mut p)?;
+            let r = kosha.verify(vopts, &mut p)?;
             println!(
                 "Checked {} packs and {} files.",
                 r.packs_checked, r.files_checked

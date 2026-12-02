@@ -5,6 +5,7 @@
 //!   a newer version from elsewhere may replace it; one that does not match is kept, and the
 //!   incoming version is written beside it as a conflict copy.
 //! - `chunks`: where each chunk this device has seen is stored, so it is never sent twice.
+//! - `state`: small values such as when the clean-up and check jobs last ran.
 
 use std::path::Path;
 
@@ -35,7 +36,8 @@ impl Local {
                  root TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
                  mtime_ns INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (root, path));
              CREATE TABLE IF NOT EXISTS chunks (
-                 id TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);",
+                 id TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         Ok(Local { conn })
     }
@@ -55,6 +57,40 @@ impl Local {
                 },
             )
             .optional()?)
+    }
+
+    /// A small piece of this device's state, such as when a job last ran.
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Every baseline of folder `root`, by path.
+    pub fn baselines(&self, root: &str) -> Result<std::collections::HashMap<String, Baseline>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT path, size, mtime_ns, hash FROM baseline WHERE root = ?")?;
+        let rows = st.query_map([root], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Baseline {
+                    size: r.get::<_, i64>(1)? as u64,
+                    mtime_ns: r.get(2)?,
+                    hash: r.get(3)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn set_baselines(&mut self, root: &str, items: &[(String, Baseline)]) -> Result<()> {
