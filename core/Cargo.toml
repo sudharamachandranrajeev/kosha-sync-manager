@@ -29,6 +29,7 @@ zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 [target.'cfg(windows)'.dependencies]
 keyring-core = "1"
 windows-native-keyring-store = "1"
+windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_Power"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -12,7 +12,9 @@ pub mod crypto;
 pub mod engine;
 pub mod hub;
 pub mod local;
+pub mod manage;
 pub mod pack;
+pub mod power;
 pub mod run;
 pub mod teldrive;
 

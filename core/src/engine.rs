@@ -76,6 +76,25 @@ pub struct SyncReport {
     pub copied_here: u64,
     pub failed: Vec<String>,
     pub skipped: Vec<String>,
+    /// What this sync did, file by file (also kept in this device's activity log).
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Sent,
+    Deleted,
+    Received,
+    Trashed,
+    Conflict,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Change {
+    pub kind: ChangeKind,
+    pub path: String,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -142,7 +161,7 @@ fn check_root(root: &str) -> Result<()> {
 }
 
 /// `dir` joined with an index path, refusing anything that could step outside `dir`.
-fn safe_join(dir: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn safe_join(dir: &Path, rel: &str) -> Option<PathBuf> {
     if rel.is_empty() || rel.contains(['\0', '\\']) || rel.starts_with('/') {
         return None;
     }
@@ -165,7 +184,7 @@ fn safe_join(dir: &Path, rel: &str) -> Option<PathBuf> {
         .then_some(out)
 }
 
-fn rel_path(dir: &Path, path: &Path) -> Option<String> {
+pub(crate) fn rel_path(dir: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(dir).ok()?;
     let mut parts = Vec::new();
     for c in rel.components() {
@@ -687,6 +706,10 @@ impl Kosha {
                     } else {
                         p.report.sent_new += 1
                     }
+                    p.report.changes.push(Change {
+                        kind: ChangeKind::Sent,
+                        path: rel.clone(),
+                    });
                 }
                 Ok(false) => p
                     .report
@@ -720,6 +743,10 @@ impl Kosha {
             }
             local.forget_baselines(root, &delete_there)?;
             report.sent_deleted = rows.len() as u64;
+            report.changes.extend(delete_there.iter().map(|p| Change {
+                kind: ChangeKind::Deleted,
+                path: p.clone(),
+            }));
         }
 
         // Receive, in storage order so whole packs are read once. Files already here with the
@@ -844,8 +871,16 @@ impl Kosha {
                     return Err(Error::Stopped);
                 }
                 report.conflicts.push(format!("{} -> {copy}", row.path));
+                report.changes.push(Change {
+                    kind: ChangeKind::Conflict,
+                    path: row.path.clone(),
+                });
             } else {
                 report.received += 1;
+                report.changes.push(Change {
+                    kind: ChangeKind::Received,
+                    path: row.path.clone(),
+                });
                 done.push((
                     row.path.clone(),
                     Baseline {
@@ -877,6 +912,10 @@ impl Kosha {
             match to_trash(&dir, &path, now) {
                 Ok(()) => {
                     report.trashed += 1;
+                    report.changes.push(Change {
+                        kind: ChangeKind::Trashed,
+                        path: path.clone(),
+                    });
                     remove_empty_parents(&dir, &here);
                     gone.push(path);
                 }
@@ -887,6 +926,8 @@ impl Kosha {
         }
         local.forget_baselines(root, &gone)?;
         self.hub.sync()?;
+        local.log(root, &report.changes, &report.failed)?;
+        local.set(&format!("synced:{root}"), &now_secs().to_string())?;
         Ok(report)
     }
 
@@ -1440,7 +1481,7 @@ fn stamp(secs: u64) -> String {
 }
 
 /// Move `dir/rel` into `dir/.kosha-trash/<time>/rel`.
-fn to_trash(dir: &Path, rel: &str, now: u64) -> std::io::Result<()> {
+pub(crate) fn to_trash(dir: &Path, rel: &str, now: u64) -> std::io::Result<()> {
     let to = dir.join(TRASH).join(stamp(now)).join(rel);
     if let Some(p) = to.parent() {
         std::fs::create_dir_all(p)?;
@@ -1465,7 +1506,7 @@ fn purge_trash(dir: &Path) {
 }
 
 /// Remove folders left empty by moving `file` away, up to (not including) `dir`.
-fn remove_empty_parents(dir: &Path, file: &Path) {
+pub(crate) fn remove_empty_parents(dir: &Path, file: &Path) {
     let mut p = file.parent();
     while let Some(d) = p {
         if d == dir || !d.starts_with(dir) || std::fs::remove_dir(d).is_err() {

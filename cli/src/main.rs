@@ -27,7 +27,10 @@ Folders on this device:
   kosha folder pause <name> | resume <name> | remove <name>
   kosha folder list                      every device's folders
   kosha sync [<name>] [--allow-mass-delete]   sync now (all folders, or one)
-  kosha run                              keep syncing: watch for changes until stopped
+  kosha run [--on-metered] [--not-on-battery]
+                                         keep syncing: watch for changes until stopped.
+                                         Waits on metered connections unless --on-metered.
+  kosha pause <minutes> | kosha resume   pause syncing on this device
 
 One-off copies:
   kosha push <name> <folder> [--allow-mass-delete]   send a folder, one way
@@ -429,7 +432,12 @@ fn run(args: &[String]) -> Result<bool, Error> {
         Some("run") => {
             println!("Kosha is syncing this device's folders. Stop with Ctrl+C.");
             let stop = AtomicBool::new(false);
-            kosha.run(&stop, RunOptions::default(), &mut |e| match e {
+            let ropts = RunOptions {
+                pause_on_metered: !flag("--on-metered"),
+                pause_on_battery: flag("--not-on-battery"),
+                ..RunOptions::default()
+            };
+            kosha.run(&stop, ropts, &mut |e| match e {
                 RunEvent::Synced { root, report: r } => {
                     if let Some(s) = summary(r) {
                         println!("{root}: {s}");
@@ -453,6 +461,8 @@ fn run(args: &[String]) -> Result<bool, Error> {
                         size(r.bytes_freed)
                     )
                 }
+                RunEvent::Paused(Some(why)) => println!("Waiting: {why}."),
+                RunEvent::Paused(None) => println!("Syncing again."),
                 RunEvent::Checked(r) if !r.packs_bad.is_empty() => println!(
                     "Weekly check: {} DAMAGED packs: {:?}. Run `kosha verify --deep`.",
                     r.packs_bad.len(),
@@ -474,6 +484,18 @@ fn run(args: &[String]) -> Result<bool, Error> {
             let r = kosha.pull(plain[0], &PathBuf::from(plain[1]), &mut p)?;
             report(plain[0], &r);
             return Ok(r.failed.is_empty());
+        }
+        Some("pause") => {
+            need(1)?;
+            let mins: u64 = plain[0].parse().map_err(|_| {
+                Error::Message(format!("'{}' is not a number of minutes", plain[0]))
+            })?;
+            kosha.pause_until(kosha_core::now_secs() + mins * 60)?;
+            println!("Paused for {mins} minutes. `kosha resume` starts again sooner.");
+        }
+        Some("resume") => {
+            kosha.pause_until(0)?;
+            println!("Syncing is no longer paused.");
         }
         Some("history") => {
             need(2)?;

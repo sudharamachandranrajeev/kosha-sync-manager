@@ -6,13 +6,33 @@
 //!   incoming version is written beside it as a conflict copy.
 //! - `chunks`: where each chunk this device has seen is stored, so it is never sent twice.
 //! - `state`: small values such as when the clean-up and check jobs last ran.
+//! - `activity`: the last few thousand things syncs did here, for the app's activity view.
 
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
+use crate::engine::{Change, ChangeKind};
 use crate::pack::ChunkRef;
+
+/// Activity rows kept on this device.
+pub const ACTIVITY_KEPT: i64 = 5000;
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Activity {
+    pub at: u64,
+    pub root: String,
+    pub kind: ChangeKind,
+    pub path: String,
+}
+
+fn kind_name(k: ChangeKind) -> String {
+    serde_json::to_value(k)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
 
 pub struct Local {
     conn: Connection,
@@ -37,7 +57,10 @@ impl Local {
                  mtime_ns INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (root, path));
              CREATE TABLE IF NOT EXISTS chunks (
                  id TEXT PRIMARY KEY, pack TEXT NOT NULL, off INTEGER NOT NULL, len INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS activity (
+                 n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, root TEXT NOT NULL,
+                 kind TEXT NOT NULL, path TEXT NOT NULL);",
         )?;
         Ok(Local { conn })
     }
@@ -73,6 +96,51 @@ impl Local {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// Add what a sync did to the activity log, which keeps the newest [`ACTIVITY_KEPT`] rows.
+    pub fn log(&mut self, root: &str, changes: &[Change], failed: &[String]) -> Result<()> {
+        if changes.is_empty() && failed.is_empty() {
+            return Ok(());
+        }
+        let now = crate::now_secs() as i64;
+        let tx = self.conn.transaction()?;
+        {
+            let mut st =
+                tx.prepare("INSERT INTO activity (at, root, kind, path) VALUES (?, ?, ?, ?)")?;
+            let failed = failed.iter().map(|f| (ChangeKind::Failed, f.as_str()));
+            for (kind, path) in changes
+                .iter()
+                .map(|c| (c.kind, c.path.as_str()))
+                .chain(failed)
+            {
+                st.execute(params![now, root, kind_name(kind), path])?;
+            }
+            tx.execute(
+                "DELETE FROM activity WHERE n <= (SELECT MAX(n) FROM activity) - ?",
+                [ACTIVITY_KEPT],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The newest activity, newest first, for one folder or all.
+    pub fn activity(&self, root: Option<&str>, limit: u32) -> Result<Vec<Activity>> {
+        let mut st = self.conn.prepare(
+            "SELECT at, root, kind, path FROM activity WHERE ?1 IS NULL OR root = ?1 ORDER BY n DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![root, limit], |r| {
+            let kind: String = r.get(2)?;
+            Ok(Activity {
+                at: r.get::<_, i64>(0)? as u64,
+                root: r.get(1)?,
+                kind: serde_json::from_value(serde_json::Value::String(kind))
+                    .unwrap_or(ChangeKind::Failed),
+                path: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Every baseline of folder `root`, by path.

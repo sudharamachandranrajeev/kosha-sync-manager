@@ -34,6 +34,8 @@ pub enum RunEvent<'a> {
     },
     Cleaned(&'a CleanReport),
     Checked(&'a VerifyReport),
+    /// Syncing waits, and why; `None` when it starts again.
+    Paused(Option<&'a str>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,10 @@ pub struct RunOptions {
     pub quiet: Duration,
     /// Sync every folder at least this often, changed or not.
     pub rescan: Duration,
+    /// Wait while the computer runs on battery.
+    pub pause_on_battery: bool,
+    /// Wait while the connection is metered (a phone hotspot, a capped plan).
+    pub pause_on_metered: bool,
 }
 
 impl Default for RunOptions {
@@ -52,6 +58,8 @@ impl Default for RunOptions {
             poll: Duration::from_secs(120),
             quiet: Duration::from_secs(3),
             rescan: Duration::from_secs(30 * 60),
+            pause_on_battery: false,
+            pause_on_metered: true,
         }
     }
 }
@@ -73,6 +81,45 @@ fn interesting(dir: &Path, path: &Path) -> bool {
 }
 
 impl Kosha {
+    /// Pause syncing on this device until `until` (seconds since 1970); 0 resumes it.
+    pub fn pause_until(&self, until: u64) -> Result<()> {
+        Local::open(self.home())?.set("pause_until", &until.to_string())
+    }
+
+    /// Until when syncing is paused by hand, if it is.
+    pub fn paused_until(&self) -> Option<u64> {
+        let t: u64 = Local::open(self.home())
+            .ok()?
+            .get("pause_until")
+            .ok()??
+            .parse()
+            .ok()?;
+        (t > now_secs()).then_some(t)
+    }
+
+    /// When this device last reached the Brahma server from the background loop.
+    pub fn last_contact(&self) -> Option<u64> {
+        Local::open(self.home())
+            .ok()?
+            .get("contact")
+            .ok()??
+            .parse()
+            .ok()
+    }
+
+    /// Why the background loop is waiting right now, if it is.
+    pub fn pause_reason(&self, opts: &RunOptions) -> Option<String> {
+        if self.paused_until().is_some() {
+            Some("paused".into())
+        } else if opts.pause_on_metered && crate::power::metered() {
+            Some("on a metered connection".into())
+        } else if opts.pause_on_battery && crate::power::on_battery() {
+            Some("on battery".into())
+        } else {
+            None
+        }
+    }
+
     /// Run until `stop` is set. Errors in one folder are reported and retried later; only a
     /// failure to start the file watcher ends the loop.
     pub fn run(
@@ -92,8 +139,27 @@ impl Kosha {
         let mut dirty: HashSet<String> = HashSet::new();
         let mut last_poll: Option<Instant> = None;
         let mut last_full: Option<Instant> = None;
+        let mut paused: Option<String> = None;
 
         while !stop.load(Ordering::Relaxed) {
+            let why = self.pause_reason(&opts);
+            if why != paused {
+                on(RunEvent::Paused(why.as_deref()));
+                if why.is_none() {
+                    last_poll = None; // catch up at once
+                }
+                paused = why;
+            }
+            if paused.is_some() {
+                let until = Instant::now() + opts.poll.min(Duration::from_secs(60));
+                while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                // Changes seen meanwhile are picked up by the full sync after the pause.
+                while rx.try_recv().is_ok() {}
+                dirty.insert(String::new());
+                continue;
+            }
             let folders = match self.my_folders() {
                 Ok(f) => f.into_iter().filter(|f| !f.paused).collect::<Vec<_>>(),
                 Err(e) => {
@@ -124,7 +190,13 @@ impl Kosha {
             // Did another device change something?
             if last_poll.is_none_or(|t| t.elapsed() >= opts.poll) {
                 last_poll = Some(Instant::now());
-                match self.hub.sync() {
+                let r = self.hub.sync();
+                if r.is_ok()
+                    && let Ok(l) = Local::open(self.home())
+                {
+                    let _ = l.set("contact", &now_secs().to_string());
+                }
+                match r {
                     Ok(n) if n > 0 => dirty.insert(String::new()),
                     Ok(_) => false,
                     Err(e) => {

@@ -109,6 +109,13 @@ fn two_devices_sync_both_ways() {
     }
     assert_eq!(sync(&a).sent_new, 28);
     assert_eq!(sync(&b).received, 28);
+    let log = b.activity(Some(&root), 100).unwrap();
+    assert_eq!(log.len(), 28, "B's activity log lists each received file");
+    assert!(
+        log.iter()
+            .all(|e| e.kind == kosha_core::engine::ChangeKind::Received)
+    );
+    assert!(b.last_synced(&root).unwrap().is_some());
     assert_eq!(files(&da), files(&db));
     let r = sync(&a);
     assert_eq!(
@@ -263,6 +270,8 @@ fn two_devices_sync_both_ways() {
         poll: Duration::from_secs(1),
         quiet: Duration::from_millis(300),
         rescan: Duration::from_secs(60),
+        pause_on_battery: false,
+        pause_on_metered: false,
     };
     std::thread::scope(|s| {
         for k in [&a, &b] {

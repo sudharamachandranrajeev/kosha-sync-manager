@@ -432,3 +432,239 @@ impl Teldrive {
         }
     }
 }
+
+/// Connecting a storage server by signing in to its Telegram account with a QR code, the way
+/// teldrive's own web page does, then making an API key for this account. The QR code is
+/// scanned in the Telegram app (Settings, Devices, Link Desktop Device).
+pub struct TelegramLogin {
+    td: Teldrive,
+}
+
+/// Where a QR sign-in has got to.
+#[derive(Debug, PartialEq)]
+pub enum Login {
+    /// Not scanned yet. Show this link as a QR code; it changes now and then.
+    Scan { flow: String, qr: String },
+    /// Scanned; the account has a cloud password (two-step verification).
+    Password { flow: String },
+    /// Signed in; `token` makes the API key.
+    Done { token: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginReply {
+    flow_id: Option<String>,
+    qr_url: Option<String>,
+    state: Option<String>,
+    access_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct KeyCreated {
+    secret: String,
+}
+
+impl TelegramLogin {
+    pub fn new(base: &str) -> Result<TelegramLogin> {
+        Ok(TelegramLogin {
+            td: Teldrive::new(base, "")?,
+        })
+    }
+
+    fn post(
+        &self,
+        what: &str,
+        path: &str,
+        body: serde_json::Value,
+        token: Option<&str>,
+    ) -> Result<Response> {
+        let key = idempotency_key();
+        self.td.call(what, || {
+            let b = self
+                .td
+                .http
+                .post(format!("{}{path}", self.td.base))
+                .header("Idempotency-Key", &key)
+                .json(&body);
+            match token {
+                Some(t) => b.bearer_auth(t),
+                None => b,
+            }
+        })
+    }
+
+    fn reply(&self, flow: &str, r: LoginReply) -> Result<Login> {
+        if let Some(token) = r.access_token {
+            return Ok(Login::Done { token });
+        }
+        let flow = r.flow_id.unwrap_or_else(|| flow.to_string());
+        if r.state.as_deref() == Some("password_required") {
+            return Ok(Login::Password { flow });
+        }
+        match r.qr_url {
+            Some(qr) => Ok(Login::Scan { flow, qr }),
+            None => Err(Error::Message(
+                "the storage server's sign-in gave no QR code".into(),
+            )),
+        }
+    }
+
+    /// Start a sign-in: the first QR code.
+    pub fn start(&self) -> Result<Login> {
+        let r = self.post(
+            "start Telegram sign-in",
+            "/v1/auth/telegram/qr/start",
+            json!({}),
+            None,
+        )?;
+        let r: LoginReply = Teldrive::json("start Telegram sign-in", r)?;
+        self.reply("", r)
+    }
+
+    /// Ask whether the code was scanned. Call every couple of seconds while showing it. An
+    /// expired sign-in comes back as an error with status 410: start again.
+    pub fn poll(&self, flow: &str) -> Result<Login> {
+        let r = self.post(
+            "check Telegram sign-in",
+            "/v1/auth/telegram/qr/poll",
+            json!({ "flowId": flow }),
+            None,
+        )?;
+        let r: LoginReply = Teldrive::json("check Telegram sign-in", r)?;
+        self.reply(flow, r)
+    }
+
+    /// Give the account's cloud password.
+    pub fn password(&self, flow: &str, password: &str) -> Result<Login> {
+        let r = self.post(
+            "check the Telegram password",
+            "/v1/auth/telegram/verify-password",
+            json!({ "flowId": flow, "password": password }),
+            None,
+        )?;
+        let r: LoginReply = Teldrive::json("check the Telegram password", r)?;
+        self.reply(flow, r)
+    }
+
+    /// Make an API key named `name` for the signed-in account. Its secret is shown only once.
+    pub fn make_key(&self, token: &str, name: &str) -> Result<String> {
+        let r = self.post(
+            "make an API key",
+            "/v1/api-keys",
+            json!({ "name": name }),
+            Some(token),
+        )?;
+        Ok(Teldrive::json::<KeyCreated>("make an API key", r)?.secret)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    /// A server that answers each request in turn with the next canned reply, and hands back
+    /// what it was sent.
+    fn serve(replies: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in replies {
+                let (mut s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let mut b = vec![0; len];
+                r.read_exact(&mut b).unwrap();
+                seen.push(head + &String::from_utf8(b).unwrap());
+                write!(
+                    s,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn qr_sign_in_with_password_then_key() {
+        let (url, h) = serve(vec![
+            (
+                200,
+                r#"{"flowId":"f1","qrUrl":"tg://login?token=a","qrExpiresAt":"x"}"#,
+            ),
+            (
+                200,
+                r#"{"flowId":"f1","state":"pending","qrUrl":"tg://login?token=b"}"#,
+            ),
+            (200, r#"{"flowId":"f1","state":"password_required"}"#),
+            (200, r#"{"accessToken":"tok","tokenType":"Bearer"}"#),
+            (201, r#"{"id":"k","name":"Kosha","secret":"tdk_secret"}"#),
+        ]);
+        let l = TelegramLogin::new(&url).unwrap();
+        assert_eq!(
+            l.start().unwrap(),
+            Login::Scan {
+                flow: "f1".into(),
+                qr: "tg://login?token=a".into()
+            }
+        );
+        assert_eq!(
+            l.poll("f1").unwrap(),
+            Login::Scan {
+                flow: "f1".into(),
+                qr: "tg://login?token=b".into()
+            }
+        );
+        assert_eq!(l.poll("f1").unwrap(), Login::Password { flow: "f1".into() });
+        assert_eq!(
+            l.password("f1", "pw").unwrap(),
+            Login::Done {
+                token: "tok".into()
+            }
+        );
+        assert_eq!(l.make_key("tok", "Kosha").unwrap(), "tdk_secret");
+        let seen = h.join().unwrap();
+        assert!(
+            seen[0].starts_with("POST /v1/auth/telegram/qr/start")
+                && seen[0].to_lowercase().contains("idempotency-key")
+        );
+        assert!(seen[1].contains(r#""flowId":"f1""#));
+        assert!(
+            seen[3].starts_with("POST /v1/auth/telegram/verify-password")
+                && seen[3].contains(r#""password":"pw""#)
+        );
+        assert!(
+            seen[4].starts_with("POST /v1/api-keys")
+                && seen[4].to_lowercase().contains("authorization: bearer tok")
+        );
+    }
+
+    #[test]
+    fn expired_sign_in_is_410() {
+        let (url, h) = serve(vec![(
+            410,
+            r#"{"error":{"code":"gone","message":"expired"}}"#,
+        )]);
+        let e = TelegramLogin::new(&url).unwrap().poll("f1").unwrap_err();
+        assert_eq!(e.status(), Some(410));
+        h.join().unwrap();
+    }
+}
