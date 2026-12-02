@@ -699,7 +699,14 @@ impl Kosha {
         };
         for rel in &send {
             let d = disk[rel];
-            match p.add_file(&dir.join(rel), rel, d.size, d.mtime, d.exec, progress) {
+            // Windows has no exec bit: a script edited there keeps the one it had, so it stays
+            // runnable on Linux.
+            let exec = if cfg!(unix) {
+                d.exec
+            } else {
+                index.get(rel).is_some_and(|(_, r)| r.exec)
+            };
+            match p.add_file(&dir.join(rel), rel, d.size, d.mtime, exec, progress) {
                 Ok(true) => {
                     if index.get(rel).is_some_and(|(_, r)| r.deleted.is_none()) {
                         p.report.sent_changed += 1
