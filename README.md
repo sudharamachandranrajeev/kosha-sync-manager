@@ -23,9 +23,9 @@ there. The server keeps only the list of files. The file contents are kept in Te
 storage costs nothing. Everything is encrypted on your device before it leaves.
 
 > [!WARNING]
-> Kosha is **early alpha**. Today it is a command-line tool that keeps folders in step both
-> ways while `kosha run` is running. The desktop app, the Android app and ready-made downloads
-> are still being built. Keep another copy of anything you cannot lose.
+> Kosha is **early alpha**. There is a desktop app for Linux and Windows and a `kosha` command.
+> The Android app and ready-made downloads are still being built, so for now you build Kosha
+> yourself. Keep another copy of anything you cannot lose.
 
 ## ✨ What it does
 
@@ -46,6 +46,12 @@ storage costs nothing. Everything is encrypted on your device before it leaves.
   either direction, Kosha holds the deletions and asks you first.
 - 🤝 **Both copies kept on a clash.** If a file was changed on two devices, the one on your
   device stays and the other is saved beside it.
+- 🔴 **Tells you when you are needed, and only then.** The tray icon shows one of four states
+  by its shape: up to date, syncing, waiting, or needs you. It notifies you only about
+  something you must act on: a clash, held deletions, a folder that failed, or damaged storage.
+  Being offline for a while is a state, not an alarm.
+- 🔋 **Light on battery and data.** Kosha waits on a metered connection (a phone hotspot), and
+  on battery if you want. You can also pause it for an hour or until tomorrow.
 - ⏯️ **Picks up where it stopped.** If an upload is interrupted, the next run carries on from
   the last finished part instead of starting again.
 
@@ -60,7 +66,31 @@ You need three things:
 3. **Kosha** on each device.
 
 Ready-made downloads come later. For now, build Kosha from source (see
-[For developers](#-for-developers)), then:
+[For developers](#-for-developers)).
+
+### With the desktop app
+
+1. **Start Kosha.** It opens a short setup.
+2. **Sign in to your Brahma account.** On a new computer it may ask for your recovery key.
+3. **Connect storage.** Type your teldrive address and choose **Sign in with Telegram**. Then in
+   Telegram on your phone open **Settings → Devices → Link Desktop Device** and scan the code.
+   Kosha makes its own teldrive key and saves it in your Brahma account, so your other devices
+   skip this step. You can paste a teldrive API key instead.
+4. **Add a folder.** Choose a folder, give it a name, and choose which way changes go. Use the
+   same name on each device to keep those folders in step.
+
+After that Kosha lives in the tray. Closing the window does not stop it; **Quit Kosha** in the
+tray menu does. In the window you can:
+
+- set rules for sub-folders, with a count of how many files each rule covers before you save it;
+- settle clashes: keep yours, keep theirs, or keep both;
+- put back files from the trash, or save an earlier version of a file beside it;
+- see the latest changes, pause, and choose whether Kosha starts when you log in.
+
+If your desktop has no tray (GNOME without an extension), start Kosha again from your app menu
+to bring its window back.
+
+### With the `kosha` command
 
 1. **Sign in to Brahma** on each device:
 
@@ -178,11 +208,17 @@ packs with random names.
 <details>
 <summary><b>Build and test</b></summary>
 
-Needs a current stable Rust.
+Needs a current stable Rust. The desktop app also needs Node 24+ and
+[Tauri's system packages](https://tauri.app/start/prerequisites/).
 
 ```sh
-cargo build --release          # the `kosha` command is in ../target/release/
-cargo test                     # unit tests
+cargo build --release -p kosha-cli   # the `kosha` command is in ../target/release/
+cargo test                           # unit tests
+
+cd app
+npm install
+npm run tauri build -- --no-bundle   # the app is ../target/release/kosha-app
+npm run check                        # type-check the window's code
 ```
 
 The end-to-end tests need podman or docker, Node 24+ and the Brahma sync server:
@@ -207,6 +243,8 @@ Builds go to `../target`, outside the repository folder.
 - `core/`: the engine: chunking, encryption, packs, the teldrive client, the Brahma index,
   sync, clean-up and verify. `core/src/run.rs` is the background loop.
 - `cli/`: the `kosha` command.
+- `app/`: the desktop app. `app/src-tauri/` is its Rust side (the tray, the background loop,
+  and the commands the window calls); `app/src/` is the window, in Svelte.
 - `scripts/test-teldrive.sh`: the throwaway test server.
 </details>
 

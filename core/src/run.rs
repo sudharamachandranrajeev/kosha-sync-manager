@@ -24,6 +24,8 @@ const DAY: u64 = 24 * 3600;
 const CHECK_SAMPLE: usize = 8;
 
 pub enum RunEvent<'a> {
+    /// A folder's sync is starting.
+    Syncing { root: &'a str },
     Synced {
         root: &'a str,
         report: &'a SyncReport,
@@ -50,6 +52,8 @@ pub struct RunOptions {
     pub pause_on_battery: bool,
     /// Wait while the connection is metered (a phone hotspot, a capped plan).
     pub pause_on_metered: bool,
+    /// Sync every folder once at the start even if syncing would wait: you asked for it now.
+    pub now: bool,
 }
 
 impl Default for RunOptions {
@@ -60,6 +64,7 @@ impl Default for RunOptions {
             rescan: Duration::from_secs(30 * 60),
             pause_on_battery: false,
             pause_on_metered: true,
+            now: false,
         }
     }
 }
@@ -107,6 +112,12 @@ impl Kosha {
             .ok()
     }
 
+    fn reached_server(&self) {
+        if let Ok(l) = Local::open(self.home()) {
+            let _ = l.set("contact", &now_secs().to_string());
+        }
+    }
+
     /// Why the background loop is waiting right now, if it is.
     pub fn pause_reason(&self, opts: &RunOptions) -> Option<String> {
         if self.paused_until().is_some() {
@@ -140,9 +151,14 @@ impl Kosha {
         let mut last_poll: Option<Instant> = None;
         let mut last_full: Option<Instant> = None;
         let mut paused: Option<String> = None;
+        let mut now = opts.now;
 
         while !stop.load(Ordering::Relaxed) {
-            let why = self.pause_reason(&opts);
+            let why = if std::mem::take(&mut now) {
+                None
+            } else {
+                self.pause_reason(&opts)
+            };
             if why != paused {
                 on(RunEvent::Paused(why.as_deref()));
                 if why.is_none() {
@@ -191,10 +207,8 @@ impl Kosha {
             if last_poll.is_none_or(|t| t.elapsed() >= opts.poll) {
                 last_poll = Some(Instant::now());
                 let r = self.hub.sync();
-                if r.is_ok()
-                    && let Ok(l) = Local::open(self.home())
-                {
-                    let _ = l.set("contact", &now_secs().to_string());
+                if r.is_ok() {
+                    self.reached_server();
                 }
                 match r {
                     Ok(n) if n > 0 => dirty.insert(String::new()),
@@ -219,13 +233,18 @@ impl Kosha {
                 if !full && !dirty.contains(&f.root) {
                     continue;
                 }
+                on(RunEvent::Syncing { root: &f.root });
                 match self.sync(f, SyncOptions::default(), &mut |_| {
                     !stop.load(Ordering::Relaxed)
                 }) {
-                    Ok(r) => on(RunEvent::Synced {
-                        root: &f.root,
-                        report: &r,
-                    }),
+                    Ok(r) => {
+                        // A sync talks to the server too.
+                        self.reached_server();
+                        on(RunEvent::Synced {
+                            root: &f.root,
+                            report: &r,
+                        })
+                    }
                     Err(Error::Stopped) => break,
                     Err(e) => on(RunEvent::Failed {
                         root: &f.root,

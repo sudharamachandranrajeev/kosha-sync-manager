@@ -1,0 +1,25 @@
+[package]
+name = "kosha-app"
+description = "Kosha's desktop app: folders kept in step through your own server, with Telegram holding the encrypted bytes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kosha_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.7.4", features = [] }
+
+[dependencies]
+kosha-core = { path = "../../core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2.12.5", features = ["tray-icon"] }
+tauri-plugin-autostart = "2.7"
+tauri-plugin-dialog = "2.8"
+tauri-plugin-notification = "2.8"
+tauri-plugin-single-instance = "2.5"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+walkdir = "2.5"

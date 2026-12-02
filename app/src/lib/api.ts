@@ -1,0 +1,173 @@
+// The window's calls into Kosha. Each one is a command in src-tauri/src/lib.rs.
+import { invoke } from '@tauri-apps/api/core'
+
+export type Mode = 'both' | 'send' | 'receive' | 'off'
+export type Look = 'ok' | 'syncing' | 'paused' | 'needs'
+
+export interface Rule {
+  path: string
+  mode: Mode
+}
+
+export interface Folder {
+  device: string
+  root: string
+  path: string
+  mode: Mode
+  rules?: Rule[]
+  paused: boolean
+}
+
+export interface FolderView extends Folder {
+  files: number
+  bytes: number
+  lastSynced: number | null
+  conflicts: number
+  exists: boolean
+}
+
+export interface Need {
+  kind: 'failed' | 'held' | 'conflicts' | 'damaged' | 'missing'
+  root: string
+  text: string
+}
+
+export interface Overview {
+  signedIn: boolean
+  email: string | null
+  server: string | null
+  storage: string | null
+  look: Look
+  sentence: string
+  needs: Need[]
+  folders: FolderView[]
+  paused: string | null
+  pausedUntil: number | null
+  lastContact: number | null
+}
+
+export interface QrView {
+  state: 'scan' | 'password' | 'done' | 'expired'
+  flow: string
+  svg: string | null
+}
+
+export interface Sub {
+  name: string
+  path: string
+  mode: Mode
+  ruled: boolean
+}
+
+export interface Preview {
+  files: number
+  bytes: number
+  more: boolean
+}
+
+export interface Conflict {
+  root: string
+  path: string
+  copy: string
+  device: string
+  at: number
+}
+
+export interface Trashed {
+  root: string
+  when: string
+  path: string
+  size: number
+}
+
+export interface Version {
+  n: number
+  size: number
+  at: number
+  deleted: boolean
+  current: boolean
+  device: string
+}
+
+export interface Activity {
+  at: number
+  root: string
+  kind: 'sent' | 'deleted' | 'received' | 'trashed' | 'conflict' | 'failed'
+  path: string
+}
+
+export interface Settings {
+  pauseOnBattery: boolean
+  pauseOnMetered: boolean
+  autostart: boolean
+}
+
+export const api = {
+  status: () => invoke<Overview>('status'),
+  signIn: (server: string, email: string, password: string) =>
+    invoke<'ok' | 'recovery'>('sign_in', { server, email, password }),
+  unlock: (key: string) => invoke<void>('unlock', { key }),
+  signOut: () => invoke<void>('sign_out'),
+  connectKey: (url: string, key: string) => invoke<void>('connect_key', { url, key }),
+  qrStart: (url: string) => invoke<QrView>('qr_start', { url }),
+  qrPoll: (url: string, flow: string) => invoke<QrView>('qr_poll', { url, flow }),
+  qrPassword: (url: string, flow: string, password: string) =>
+    invoke<QrView>('qr_password', { url, flow, password }),
+  pickFolder: () => invoke<string | null>('pick_folder'),
+  folderAdd: (root: string, path: string, mode: Mode) => invoke<void>('folder_add', { root, path, mode }),
+  folderSave: (folder: Folder) => invoke<void>('folder_save', { folder }),
+  folderRemove: (root: string) => invoke<void>('folder_remove', { root }),
+  subfolders: (root: string, rel: string) => invoke<Sub[]>('subfolders', { root, rel }),
+  preview: (root: string, rel: string) => invoke<Preview>('preview', { root, rel }),
+  allowDeletions: (root: string) => invoke<void>('allow_deletions', { root }),
+  syncNow: () => invoke<void>('sync_now'),
+  conflicts: () => invoke<Conflict[]>('conflicts'),
+  resolve: (c: Conflict, keep: 'mine' | 'theirs' | 'both') =>
+    invoke<void>('resolve', { root: c.root, conflict: { copy: c.copy }, keep }),
+  trash: () => invoke<Trashed[]>('trash'),
+  untrash: (t: Trashed) => invoke<string>('untrash', { root: t.root, when: t.when, path: t.path }),
+  history: (root: string, path: string) => invoke<Version[]>('history', { root, path }),
+  restoreVersion: (root: string, path: string, n: number) =>
+    invoke<string>('restore_version', { root, path, n }),
+  activity: (root: string | null) => invoke<Activity[]>('activity', { root }),
+  settings: () => invoke<Settings>('settings'),
+  saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
+  pause: (minutes: number) => invoke<void>('pause', { minutes }),
+  checkNow: () => invoke<{ packsChecked: number; packsBad: string[] }>('check_now'),
+  quit: () => invoke<void>('quit_app'),
+}
+
+/** An error from a command, as a sentence. */
+export function why(e: unknown): string {
+  return typeof e === 'string' ? e : e instanceof Error ? e.message : String(e)
+}
+
+export function ago(secs: number | null | undefined): string {
+  if (!secs) return 'never'
+  const d = Math.max(0, Date.now() / 1000 - secs)
+  if (d < 60) return 'just now'
+  if (d < 3600) return `${Math.floor(d / 60)} min ago`
+  if (d < 86400) return `${Math.floor(d / 3600)} h ago`
+  return new Date(secs * 1000).toLocaleString()
+}
+
+export function when(secs: number): string {
+  return new Date(secs * 1000).toLocaleString()
+}
+
+export function size(b: number): string {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  while (b >= 1024 && i < u.length - 1) {
+    b /= 1024
+    i++
+  }
+  return `${i ? b.toFixed(1) : b} ${u[i]}`
+}
+
+export const modeText: Record<Mode, string> = {
+  both: 'Both ways',
+  send: 'Send only',
+  receive: 'Receive only',
+  off: 'Not synced',
+}

@@ -55,6 +55,19 @@ impl Error {
             _ => None,
         }
     }
+
+    /// The server or the storage could not be reached at all: this device is offline, or the
+    /// server is down. Worth waiting out, unlike an error the server answered with.
+    pub fn is_offline(&self) -> bool {
+        match self {
+            Error::Network(_) => true,
+            // A proxy in front of a storage server that is down.
+            Error::Remote { status, .. } => matches!(status, 502..=504),
+            // brahma-sync reports every failed request with this one message.
+            Error::Hub(m) => m == "Sync server unreachable",
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -103,4 +116,25 @@ pub(crate) fn random_id() -> String {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b).expect("the system random source works");
     hex(&b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn offline_is_told_apart() {
+        let remote = |status| Error::Remote {
+            what: "upload".into(),
+            status,
+            code: String::new(),
+            message: String::new(),
+        };
+        assert!(Error::Network("connect refused".into()).is_offline());
+        assert!(Error::Hub("Sync server unreachable".into()).is_offline());
+        assert!(remote(502).is_offline() && remote(504).is_offline());
+        assert!(!remote(401).is_offline() && !remote(500).is_offline());
+        assert!(!Error::Hub("Wrong password".into()).is_offline());
+        assert!(!Error::Integrity("bad hash".into()).is_offline());
+    }
 }

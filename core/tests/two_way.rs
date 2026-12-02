@@ -272,6 +272,7 @@ fn two_devices_sync_both_ways() {
         rescan: Duration::from_secs(60),
         pause_on_battery: false,
         pause_on_metered: false,
+        now: false,
     };
     std::thread::scope(|s| {
         for k in [&a, &b] {
@@ -298,6 +299,26 @@ fn two_devices_sync_both_ways() {
         b"written while running"
     );
     assert_eq!(files(&da), files(&db));
+
+    // Paused, the loop waits; asked to sync now, it syncs once first and then waits again.
+    a.pause_until(kosha_core::now_secs() + 3600).unwrap();
+    write(&da, "live/asked.txt", b"sent on request");
+    let mut seen = Vec::new();
+    let stop = AtomicBool::new(false);
+    a.run(&stop, RunOptions { now: true, ..opts }, &mut |e| match e {
+        RunEvent::Synced { root, .. } => seen.push(format!("synced {root}")),
+        RunEvent::Paused(Some(_)) => {
+            seen.push("paused".into());
+            stop.store(true, Ordering::Relaxed);
+        }
+        _ => {}
+    })
+    .unwrap();
+    assert_eq!(seen.last().map(String::as_str), Some("paused"), "{seen:?}");
+    assert!(seen.iter().any(|s| s.starts_with("synced")), "{seen:?}");
+    a.pause_until(0).unwrap();
+    sync(&b);
+    assert_eq!(std::fs::read(db.join("live/asked.txt")).unwrap(), b"sent on request");
 
     // Past the retention window, old versions and deletions go; unused packs are marked first
     // and removed only by a later clean-up. Everything live still comes down intact.
