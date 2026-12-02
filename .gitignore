@@ -1,6 +1,7 @@
 /target
 /.cargo/local*
 /.test-env
-app/src-tauri/gen
+app/src-tauri/gen/schemas
+# The Android project is kept (Kotlin plugin, manifest); its own .gitignore drops build output.
 app/node_modules
 app/dist

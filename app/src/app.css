@@ -35,6 +35,8 @@
 
 body {
   margin: 0;
+  /* A phone draws the page under its status bar and notch; keep content clear of them. */
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
 }
 
 h1 {

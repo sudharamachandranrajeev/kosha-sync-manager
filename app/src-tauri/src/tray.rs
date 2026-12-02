@@ -91,10 +91,7 @@ pub fn setup(app: &App) -> tauri::Result<()> {
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon(Look::Paused))
         .tooltip("Kosha: starting")
-        .menu(&Menu::with_items(
-            app,
-            &[&open, &sync, &sep, &pause, &resume, &sep2, &conflicts, &restore, &quit],
-        )?)
+        .menu(&Menu::with_items(app, &[&open, &sync, &sep, &pause, &resume, &sep2, &conflicts, &restore, &quit])?)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main(app),

@@ -6,17 +6,20 @@
 //! failed, damaged storage, or no contact with your server for a day. Everything else is a
 //! quiet state in the tray.
 
+#[cfg(target_os = "android")]
+mod phone;
+#[cfg(desktop)]
 mod tray;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use kosha_core::engine::{Kosha, SyncOptions, VerifyOptions};
 use kosha_core::device::name_for;
+use kosha_core::engine::{Entry, FetchReport, Kosha, SyncOptions, VerifyOptions};
 use kosha_core::hub::{DeviceRow, FileRow, FolderRow, Mode};
 use kosha_core::local::{Activity, Local};
 use kosha_core::manage::{self, Conflict, Keep, Trashed};
@@ -24,8 +27,10 @@ use kosha_core::run::{RunEvent, RunOptions};
 use kosha_core::teldrive::{Login, TelegramLogin};
 use kosha_core::{Error, now_secs};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{App, AppHandle, Emitter, Manager};
+#[cfg(desktop)]
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+#[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
@@ -87,6 +92,12 @@ struct Shared {
 type St<'a> = tauri::State<'a, Shared>;
 type Res<T> = Result<T, String>;
 
+/// Run a command's work off the async threads. The engine is blocking (disk, and reqwest's
+/// blocking client, which must never be made or dropped on an async thread).
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    tokio::task::block_in_place(f)
+}
+
 fn msg(e: Error) -> String {
     e.to_string()
 }
@@ -126,6 +137,8 @@ struct Overview {
     paused: Option<String>,
     paused_until: Option<u64>,
     last_contact: Option<u64>,
+    /// Running on a phone: no tray or start-at-login, and syncing folders is optional.
+    phone: bool,
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -149,7 +162,11 @@ fn overview(s: &Shared) -> Overview {
         let exists = dir.is_dir();
         let conflicts = *live.conflicts.entry(f.root.clone()).or_insert_with(|| manage::conflicts(dir).len());
         if !exists && !f.mode.receives() && !f.paused {
-            needs.push(Need { kind: "missing", root: f.root.clone(), text: format!("{} is missing at {}.", f.root, f.path) });
+            needs.push(Need {
+                kind: "missing",
+                root: f.root.clone(),
+                text: format!("{} is missing at {}.", f.root, f.path),
+            });
         }
         if let Some((n, why)) = live.held.get(&f.root) {
             needs.push(Need {
@@ -213,6 +230,8 @@ fn overview(s: &Shared) -> Overview {
         (Look::Paused, "Offline: Kosha cannot reach your server right now and keeps trying.".into())
     } else if let Some(root) = &live.syncing {
         (Look::Syncing, format!("Syncing {root}…"))
+    } else if account.is_some() && storage.is_some() && folders.is_empty() && cfg!(mobile) {
+        (Look::Ok, "No folder syncs on this phone yet. Browse shows everything in your account.".into())
     } else if account.is_none() || storage.is_none() || folders.is_empty() {
         (Look::Paused, "Not set up yet.".into())
     } else {
@@ -230,6 +249,7 @@ fn overview(s: &Shared) -> Overview {
         paused: live.paused.clone(),
         paused_until: k.paused_until(),
         last_contact,
+        phone: cfg!(mobile),
     }
 }
 
@@ -237,6 +257,7 @@ fn overview(s: &Shared) -> Overview {
 fn publish(app: &AppHandle) {
     let s = app.state::<Shared>();
     let o = overview(&s);
+    #[cfg(desktop)]
     tray::show(app, o.look, &o.sentence);
     let fresh: Vec<String> = {
         let mut live = s.live.lock().unwrap();
@@ -269,10 +290,7 @@ fn notified_before(k: &Kosha) -> BTreeSet<String> {
 }
 
 fn setting(k: &Kosha, key: &str, default: bool) -> bool {
-    Local::open(k.home())
-        .ok()
-        .and_then(|l| l.get(&format!("app.{key}")).ok().flatten())
-        .map_or(default, |v| v == "1")
+    Local::open(k.home()).ok().and_then(|l| l.get(&format!("app.{key}")).ok().flatten()).map_or(default, |v| v == "1")
 }
 
 fn run_options(k: &Kosha) -> RunOptions {
@@ -389,12 +407,17 @@ pub(crate) fn quit(app: &AppHandle) {
 
 /// `rel` inside folder `f`, or an error if it would lead out of it.
 fn inside(f: &FolderRow, rel: &str) -> Res<PathBuf> {
+    under(Path::new(&f.path), rel)
+}
+
+/// `rel` inside `base`, or an error if it would lead out of it.
+fn under(base: &Path, rel: &str) -> Res<PathBuf> {
     let rel = rel.trim_matches('/');
     // `:` would let a Windows drive prefix (`C:x`) replace the folder in `join`.
     if rel.split(['/', '\\']).any(|c| c == "..") || rel.contains(':') || Path::new(rel).is_absolute() {
         return Err("that is not a path inside the folder".into());
     }
-    Ok(if rel.is_empty() { PathBuf::from(&f.path) } else { Path::new(&f.path).join(rel) })
+    Ok(if rel.is_empty() { base.to_path_buf() } else { base.join(rel) })
 }
 
 fn my_folder(k: &Kosha, root: &str) -> Res<FolderRow> {
@@ -410,37 +433,45 @@ fn status(s: St) -> Overview {
 
 #[tauri::command]
 async fn sign_in(app: AppHandle, s: St<'_>, server: String, email: String, password: String) -> Res<&'static str> {
-    match s.kosha.hub.sign_in(server.trim(), email.trim(), &password) {
-        Err(Error::RecoveryKeyNeeded) => return Ok("recovery"),
-        r => r.map_err(msg)?,
-    }
-    s.kosha.hub.sync().map_err(msg)?;
-    restart(&app, false);
-    Ok("ok")
+    blocking(|| {
+        match s.kosha.hub.sign_in(server.trim(), email.trim(), &password) {
+            Err(Error::RecoveryKeyNeeded) => return Ok("recovery"),
+            r => r.map_err(msg)?,
+        }
+        s.kosha.hub.sync().map_err(msg)?;
+        restart(&app, false);
+        Ok("ok")
+    })
 }
 
 #[tauri::command]
 async fn unlock(app: AppHandle, s: St<'_>, key: String) -> Res<()> {
-    s.kosha.hub.unlock_with_recovery_key(key.trim()).map_err(msg)?;
-    s.kosha.hub.sync().map_err(msg)?;
-    restart(&app, false);
-    Ok(())
+    blocking(|| {
+        s.kosha.hub.unlock_with_recovery_key(key.trim()).map_err(msg)?;
+        s.kosha.hub.sync().map_err(msg)?;
+        restart(&app, false);
+        Ok(())
+    })
 }
 
 #[tauri::command]
 async fn sign_out(app: AppHandle, s: St<'_>) -> Res<()> {
-    stop_loop(&s);
-    s.kosha.hub.sign_out().map_err(msg)?;
-    *s.live.lock().unwrap() = Live::default();
-    publish(&app);
-    Ok(())
+    blocking(|| {
+        stop_loop(&s);
+        s.kosha.hub.sign_out().map_err(msg)?;
+        *s.live.lock().unwrap() = Live::default();
+        publish(&app);
+        Ok(())
+    })
 }
 
 #[tauri::command]
 async fn connect_key(app: AppHandle, s: St<'_>, url: String, key: String) -> Res<()> {
-    s.kosha.connect(url.trim(), key.trim()).map_err(msg)?;
-    restart(&app, false);
-    Ok(())
+    blocking(|| {
+        s.kosha.connect(url.trim(), key.trim()).map_err(msg)?;
+        restart(&app, false);
+        Ok(())
+    })
 }
 
 #[derive(Serialize)]
@@ -455,11 +486,7 @@ struct QrView {
 
 fn qr_svg(link: &str) -> Res<String> {
     let code = qrcode::QrCode::new(link.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(code
-        .render::<qrcode::render::svg::Color>()
-        .min_dimensions(240, 240)
-        .quiet_zone(true)
-        .build())
+    Ok(code.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).quiet_zone(true).build())
 }
 
 /// Turn a sign-in step into what the window shows; once signed in, make this computer's API
@@ -479,70 +506,92 @@ fn qr_step(app: &AppHandle, s: &Shared, url: &str, login: &TelegramLogin, step: 
 
 #[tauri::command]
 async fn qr_start(app: AppHandle, s: St<'_>, url: String) -> Res<QrView> {
-    let login = TelegramLogin::new(url.trim()).map_err(msg)?;
-    let step = login.start().map_err(msg)?;
-    qr_step(&app, &s, url.trim(), &login, step)
+    blocking(|| {
+        let login = TelegramLogin::new(url.trim()).map_err(msg)?;
+        let step = login.start().map_err(msg)?;
+        qr_step(&app, &s, url.trim(), &login, step)
+    })
 }
 
 #[tauri::command]
 async fn qr_poll(app: AppHandle, s: St<'_>, url: String, flow: String) -> Res<QrView> {
-    let login = TelegramLogin::new(url.trim()).map_err(msg)?;
-    match login.poll(&flow) {
-        Err(e) if e.status() == Some(410) => Ok(QrView { state: "expired", flow, svg: None }),
-        r => qr_step(&app, &s, url.trim(), &login, r.map_err(msg)?),
-    }
+    blocking(|| {
+        let login = TelegramLogin::new(url.trim()).map_err(msg)?;
+        match login.poll(&flow) {
+            Err(e) if e.status() == Some(410) => Ok(QrView { state: "expired", flow, svg: None }),
+            r => qr_step(&app, &s, url.trim(), &login, r.map_err(msg)?),
+        }
+    })
 }
 
 #[tauri::command]
 async fn qr_password(app: AppHandle, s: St<'_>, url: String, flow: String, password: String) -> Res<QrView> {
-    let login = TelegramLogin::new(url.trim()).map_err(msg)?;
-    let step = login.password(&flow, &password).map_err(msg)?;
-    qr_step(&app, &s, url.trim(), &login, step)
+    blocking(|| {
+        let login = TelegramLogin::new(url.trim()).map_err(msg)?;
+        let step = login.password(&flow, &password).map_err(msg)?;
+        qr_step(&app, &s, url.trim(), &login, step)
+    })
 }
 
 // ---- Folders and rules ----
 
+#[cfg(desktop)]
 #[tauri::command]
 async fn pick_folder(app: AppHandle) -> Option<String> {
-    let p = app.dialog().file().blocking_pick_folder()?;
-    p.into_path().ok().map(|p| p.to_string_lossy().into_owned())
+    blocking(|| {
+        let p = app.dialog().file().blocking_pick_folder()?;
+        p.into_path().ok().map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
+/// On a phone, folders are chosen inside the window (see `phone_dirs`).
+#[cfg(mobile)]
+#[tauri::command]
+async fn pick_folder() -> Option<String> {
+    blocking(|| None)
 }
 
 #[tauri::command]
 async fn folder_add(app: AppHandle, s: St<'_>, root: String, path: String, mode: Mode) -> Res<()> {
-    let root = root.trim().to_string();
-    if root.is_empty() {
-        return Err("give the folder a name".into());
-    }
-    if s.kosha.my_folders().map_err(msg)?.iter().any(|f| f.root == root) {
-        return Err(format!("this computer already has a folder named '{root}'"));
-    }
-    s.kosha
-        .set_folder(FolderRow { device: String::new(), root, path, mode, rules: Vec::new(), paused: false })
-        .map_err(msg)?;
-    restart(&app, false);
-    Ok(())
+    blocking(|| {
+        let root = root.trim().to_string();
+        if root.is_empty() {
+            return Err("give the folder a name".into());
+        }
+        if s.kosha.my_folders().map_err(msg)?.iter().any(|f| f.root == root) {
+            return Err(format!("this computer already has a folder named '{root}'"));
+        }
+        s.kosha
+            .set_folder(FolderRow { device: String::new(), root, path, mode, rules: Vec::new(), paused: false })
+            .map_err(msg)?;
+        restart(&app, false);
+        Ok(())
+    })
 }
 
 /// Save a folder's direction, rules or pause.
 #[tauri::command]
 async fn folder_save(app: AppHandle, s: St<'_>, folder: FolderRow) -> Res<()> {
-    let mut f = my_folder(&s.kosha, &folder.root)?;
-    f.mode = folder.mode;
-    f.rules = folder.rules;
-    f.paused = folder.paused;
-    s.kosha.set_folder(f).map_err(msg)?;
-    restart(&app, false);
-    Ok(())
+    blocking(|| {
+        let mut f = my_folder(&s.kosha, &folder.root)?;
+        f.mode = folder.mode;
+        f.rules = folder.rules;
+        f.paused = folder.paused;
+        s.kosha.set_folder(f).map_err(msg)?;
+        restart(&app, false);
+        Ok(())
+    })
 }
 
 #[tauri::command]
 async fn folder_remove(app: AppHandle, s: St<'_>, root: String) -> Res<()> {
-    my_folder(&s.kosha, &root)?;
-    s.kosha.remove_folder("", &root).map_err(msg)?;
-    s.live.lock().unwrap().conflicts.remove(&root);
-    restart(&app, false);
-    Ok(())
+    blocking(|| {
+        my_folder(&s.kosha, &root)?;
+        s.kosha.remove_folder("", &root).map_err(msg)?;
+        s.live.lock().unwrap().conflicts.remove(&root);
+        restart(&app, false);
+        Ok(())
+    })
 }
 
 #[derive(Serialize)]
@@ -559,23 +608,25 @@ struct Sub {
 /// The sub-folders of `rel` in a folder on this computer, with the way each one syncs.
 #[tauri::command]
 async fn subfolders(s: St<'_>, root: String, rel: String) -> Res<Vec<Sub>> {
-    let f = my_folder(&s.kosha, &root)?;
-    let dir = inside(&f, &rel)?;
-    let rel = rel.trim_matches('/');
-    let mut out: Vec<Sub> = std::fs::read_dir(&dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n != kosha_core::engine::TRASH)
-        .map(|name| {
-            let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            let ruled = f.rules.iter().any(|r| r.path.trim_matches('/') == path);
-            Sub { mode: f.mode_for(&path), name, path, ruled }
-        })
-        .collect();
-    out.sort_by_key(|s| s.name.to_lowercase());
-    Ok(out)
+    blocking(|| {
+        let f = my_folder(&s.kosha, &root)?;
+        let dir = inside(&f, &rel)?;
+        let rel = rel.trim_matches('/');
+        let mut out: Vec<Sub> = std::fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n != kosha_core::engine::TRASH)
+            .map(|name| {
+                let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+                let ruled = f.rules.iter().any(|r| r.path.trim_matches('/') == path);
+                Sub { mode: f.mode_for(&path), name, path, ruled }
+            })
+            .collect();
+        out.sort_by_key(|s| s.name.to_lowercase());
+        Ok(out)
+    })
 }
 
 #[derive(Serialize)]
@@ -590,28 +641,32 @@ struct Preview {
 /// How many files a rule on `rel` would cover, for the rule editor's live preview.
 #[tauri::command]
 async fn preview(s: St<'_>, root: String, rel: String) -> Res<Preview> {
-    let f = my_folder(&s.kosha, &root)?;
-    let mut p = Preview { files: 0, bytes: 0, more: false };
-    for e in walkdir::WalkDir::new(inside(&f, &rel)?).into_iter().filter_map(|e| e.ok()) {
-        if e.file_type().is_file() {
-            p.files += 1;
-            p.bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-            if p.files >= 200_000 {
-                p.more = true;
-                break;
+    blocking(|| {
+        let f = my_folder(&s.kosha, &root)?;
+        let mut p = Preview { files: 0, bytes: 0, more: false };
+        for e in walkdir::WalkDir::new(inside(&f, &rel)?).into_iter().filter_map(|e| e.ok()) {
+            if e.file_type().is_file() {
+                p.files += 1;
+                p.bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+                if p.files >= 200_000 {
+                    p.more = true;
+                    break;
+                }
             }
         }
-    }
-    Ok(p)
+        Ok(p)
+    })
 }
 
 /// Sync one folder now, and carry out deletions Kosha held there.
 #[tauri::command]
 async fn allow_deletions(app: AppHandle, s: St<'_>, root: String) -> Res<()> {
-    let f = my_folder(&s.kosha, &root)?;
-    let r = s.kosha.sync(&f, SyncOptions { allow_mass_delete: true }, &mut |_| true).map_err(msg)?;
-    on_event(&app, RunEvent::Synced { root: &root, report: &r });
-    Ok(())
+    blocking(|| {
+        let f = my_folder(&s.kosha, &root)?;
+        let r = s.kosha.sync(&f, SyncOptions { allow_mass_delete: true }, &mut |_| true).map_err(msg)?;
+        on_event(&app, RunEvent::Synced { root: &root, report: &r });
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -635,29 +690,33 @@ struct ConflictView {
 
 #[tauri::command]
 async fn conflicts(s: St<'_>) -> Res<Vec<ConflictView>> {
-    let (devices, me) = devices(&s.kosha);
-    let mut out = Vec::new();
-    for f in s.kosha.my_folders().map_err(msg)? {
-        out.extend(manage::conflicts(Path::new(&f.path)).into_iter().map(|mut c| {
-            c.device = name_for(&devices, &me, &c.device);
-            ConflictView { root: f.root.clone(), c }
-        }));
-    }
-    Ok(out)
+    blocking(|| {
+        let (devices, me) = devices(&s.kosha);
+        let mut out = Vec::new();
+        for f in s.kosha.my_folders().map_err(msg)? {
+            out.extend(manage::conflicts(Path::new(&f.path)).into_iter().map(|mut c| {
+                c.device = name_for(&devices, &me, &c.device);
+                ConflictView { root: f.root.clone(), c }
+            }));
+        }
+        Ok(out)
+    })
 }
 
 #[tauri::command]
 async fn resolve(app: AppHandle, s: St<'_>, root: String, conflict: ConflictIn, keep: Keep) -> Res<()> {
-    let f = my_folder(&s.kosha, &root)?;
-    let dir = PathBuf::from(&f.path);
-    let c = manage::conflicts(&dir)
-        .into_iter()
-        .find(|c| c.copy == conflict.copy)
-        .ok_or("that conflict is already settled")?;
-    manage::resolve(&dir, &c, keep).map_err(msg)?;
-    s.live.lock().unwrap().conflicts.insert(root, manage::conflicts(&dir).len());
-    sync_soon(&app);
-    Ok(())
+    blocking(|| {
+        let f = my_folder(&s.kosha, &root)?;
+        let dir = PathBuf::from(&f.path);
+        let c = manage::conflicts(&dir)
+            .into_iter()
+            .find(|c| c.copy == conflict.copy)
+            .ok_or("that conflict is already settled")?;
+        manage::resolve(&dir, &c, keep).map_err(msg)?;
+        s.live.lock().unwrap().conflicts.insert(root, manage::conflicts(&dir).len());
+        sync_soon(&app);
+        Ok(())
+    })
 }
 
 #[derive(serde::Deserialize)]
@@ -674,25 +733,29 @@ struct TrashView {
 
 #[tauri::command]
 async fn trash(s: St<'_>) -> Res<Vec<TrashView>> {
-    let mut out = Vec::new();
-    for f in s.kosha.my_folders().map_err(msg)? {
-        out.extend(manage::trash(Path::new(&f.path)).into_iter().map(|t| TrashView { root: f.root.clone(), t }));
-    }
-    out.sort_by(|a, b| b.t.when.cmp(&a.t.when));
-    Ok(out)
+    blocking(|| {
+        let mut out = Vec::new();
+        for f in s.kosha.my_folders().map_err(msg)? {
+            out.extend(manage::trash(Path::new(&f.path)).into_iter().map(|t| TrashView { root: f.root.clone(), t }));
+        }
+        out.sort_by(|a, b| b.t.when.cmp(&a.t.when));
+        Ok(out)
+    })
 }
 
 #[tauri::command]
 async fn untrash(app: AppHandle, s: St<'_>, root: String, when: String, path: String) -> Res<String> {
-    let f = my_folder(&s.kosha, &root)?;
-    let dir = PathBuf::from(&f.path);
-    let t = manage::trash(&dir)
-        .into_iter()
-        .find(|t| t.when == when && t.path == path)
-        .ok_or("that file is no longer in the trash")?;
-    let to = manage::untrash(&dir, &t, None).map_err(msg)?;
-    sync_soon(&app);
-    Ok(to)
+    blocking(|| {
+        let f = my_folder(&s.kosha, &root)?;
+        let dir = PathBuf::from(&f.path);
+        let t = manage::trash(&dir)
+            .into_iter()
+            .find(|t| t.when == when && t.path == path)
+            .ok_or("that file is no longer in the trash")?;
+        let to = manage::untrash(&dir, &t, None).map_err(msg)?;
+        sync_soon(&app);
+        Ok(to)
+    })
 }
 
 #[derive(Serialize)]
@@ -709,46 +772,183 @@ struct VersionView {
 
 #[tauri::command]
 async fn history(s: St<'_>, root: String, path: String) -> Res<Vec<VersionView>> {
-    let v: Vec<FileRow> = s.kosha.history(&root, path.trim_matches('/')).map_err(msg)?;
-    let (devices, me) = devices(&s.kosha);
-    Ok(v.iter()
-        .enumerate()
-        .map(|(n, r)| VersionView {
-            n,
-            size: r.size,
-            at: r.deleted.unwrap_or(r.updated),
-            deleted: r.deleted.is_some(),
-            current: n == 0 && r.deleted.is_none(),
-            device: name_for(&devices, &me, &r.device),
-        })
-        .collect())
+    blocking(|| {
+        let v: Vec<FileRow> = s.kosha.history(&root, path.trim_matches('/')).map_err(msg)?;
+        let (devices, me) = devices(&s.kosha);
+        Ok(v.iter()
+            .enumerate()
+            .map(|(n, r)| VersionView {
+                n,
+                size: r.size,
+                at: r.deleted.unwrap_or(r.updated),
+                deleted: r.deleted.is_some(),
+                current: n == 0 && r.deleted.is_none(),
+                device: name_for(&devices, &me, &r.device),
+            })
+            .collect())
+    })
 }
 
 /// Save version `n` of a file beside it, under a name of its own. Returns that name.
 #[tauri::command]
 async fn restore_version(app: AppHandle, s: St<'_>, root: String, path: String, n: usize) -> Res<String> {
-    let f = my_folder(&s.kosha, &root)?;
-    let path = path.trim_matches('/').to_string();
-    let v = s.kosha.history(&root, &path).map_err(msg)?;
-    let row = v.get(n).ok_or("there is no such version")?;
-    let at = Path::new(&f.path).join(&path);
-    let stem = at.file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-    let ext = at.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
-    let to = (1..)
-        .map(|i| {
-            let tail = if i == 1 { String::new() } else { format!(" {i}") };
-            at.with_file_name(format!("{stem} (version {n}{tail}){ext}"))
-        })
-        .find(|p| p.symlink_metadata().is_err())
-        .expect("some name is free");
-    s.kosha.restore(row, &to).map_err(msg)?;
-    sync_soon(&app);
-    Ok(to.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
+    blocking(|| {
+        let f = my_folder(&s.kosha, &root)?;
+        let path = path.trim_matches('/').to_string();
+        let v = s.kosha.history(&root, &path).map_err(msg)?;
+        let row = v.get(n).ok_or("there is no such version")?;
+        let at = Path::new(&f.path).join(&path);
+        let stem = at.file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+        let ext = at.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
+        let to = (1..)
+            .map(|i| {
+                let tail = if i == 1 { String::new() } else { format!(" {i}") };
+                at.with_file_name(format!("{stem} (version {n}{tail}){ext}"))
+            })
+            .find(|p| p.symlink_metadata().is_err())
+            .expect("some name is free");
+        s.kosha.restore(row, &to).map_err(msg)?;
+        sync_soon(&app);
+        Ok(to.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string())
+    })
 }
 
 #[tauri::command]
 async fn activity(s: St<'_>, root: Option<String>) -> Res<Vec<Activity>> {
-    s.kosha.activity(root.as_deref(), 200).map_err(msg)
+    blocking(|| s.kosha.activity(root.as_deref(), 200).map_err(msg))
+}
+
+// ---- Browse: every folder in the account, read from the index ----
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrowseFolder {
+    root: String,
+    files: u64,
+    size: u64,
+    /// Synced on this device.
+    here: bool,
+}
+
+#[tauri::command]
+async fn browse_folders(s: St<'_>) -> Res<Vec<BrowseFolder>> {
+    blocking(|| {
+        // Best effort: a fresh listing if the server can be reached, the last one if not.
+        let _ = s.kosha.hub.sync();
+        let mine: HashSet<String> = s.kosha.my_folders().map_err(msg)?.into_iter().map(|f| f.root).collect();
+        Ok(s.kosha
+            .folders()
+            .map_err(msg)?
+            .into_iter()
+            .map(|(root, files, size)| BrowseFolder { here: mine.contains(&root), root, files, size })
+            .collect())
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryView {
+    #[serde(flatten)]
+    e: Entry,
+    /// The device that made this version (files only).
+    from: String,
+}
+
+#[tauri::command]
+async fn browse(s: St<'_>, root: String, dir: String) -> Res<Vec<EntryView>> {
+    blocking(|| {
+        let (devices, me) = devices(&s.kosha);
+        Ok(s.kosha
+            .list(&root, &dir)
+            .map_err(msg)?
+            .into_iter()
+            .map(|e| EntryView { from: if e.dir { String::new() } else { name_for(&devices, &me, &e.device) }, e })
+            .collect())
+    })
+}
+
+/// Where kept copies go: `Download/Kosha` (on a phone, the one other apps see).
+fn keep_dir(app: &AppHandle) -> Res<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let st = phone::storage(app)?;
+        if !st.granted {
+            return Err("Kosha needs \"All files access\" to save into Download. Turn it on in Settings.".into());
+        }
+        Ok(st.downloads.join("Kosha"))
+    }
+    #[cfg(not(target_os = "android"))]
+    app.path().download_dir().map(|d| d.join("Kosha")).map_err(|e| format!("no Downloads folder: {e}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeepView {
+    #[serde(flatten)]
+    r: FetchReport,
+    /// Where the copy went.
+    place: String,
+}
+
+/// Save a copy of a file, or a whole sub-folder (`path` "" for the whole folder), into
+/// `Download/Kosha/<folder>/…`.
+#[tauri::command]
+async fn keep(app: AppHandle, s: St<'_>, root: String, path: String) -> Res<KeepView> {
+    blocking(|| {
+        let to = under(&under(&keep_dir(&app)?, &root)?, &path)?;
+        let r = s.kosha.fetch(&root, &path, &to).map_err(msg)?;
+        Ok(KeepView { r, place: to.to_string_lossy().into_owned() })
+    })
+}
+
+/// Fetch one file into the app's cache and hand it to another app to open.
+#[cfg(target_os = "android")]
+#[tauri::command]
+async fn open_file(app: AppHandle, s: St<'_>, root: String, path: String) -> Res<()> {
+    blocking(|| {
+        let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?.join("open");
+        // Only the latest opened file is kept.
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = path.rsplit('/').next().unwrap_or("file");
+        let to = under(&dir, name)?;
+        s.kosha.fetch(&root, &path, &to).map_err(msg)?;
+        phone::open(&app, &to)
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+async fn open_file() -> Res<()> {
+    blocking(|| Err("Opening from storage is for phones. Use Keep instead.".into()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StorageView {
+    /// Kosha may use ordinary folders (always so off Android).
+    granted: bool,
+}
+
+#[tauri::command]
+async fn storage_access(app: AppHandle) -> Res<StorageView> {
+    #[cfg(target_os = "android")]
+    return Ok(StorageView { granted: phone::storage(&app)?.granted });
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(StorageView { granted: true })
+    }
+}
+
+#[tauri::command]
+async fn ask_storage_access(app: AppHandle) -> Res<()> {
+    #[cfg(target_os = "android")]
+    return phone::ask_storage(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
 }
 
 // ---- Settings ----
@@ -766,33 +966,46 @@ struct Settings {
 
 #[tauri::command]
 fn settings(app: AppHandle, s: St) -> Settings {
+    #[cfg(mobile)]
+    let _ = app;
     Settings {
         pause_on_battery: setting(&s.kosha, "battery", false),
         pause_on_metered: setting(&s.kosha, "metered", true),
+        #[cfg(desktop)]
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        // A phone's background job is always on; nothing starts "at login".
+        #[cfg(mobile)]
+        autostart: false,
         device_name: s.kosha.device_name(),
     }
 }
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, s: St<'_>, settings: Settings) -> Res<()> {
-    let l = Local::open(s.kosha.home()).map_err(msg)?;
-    let b = |v: bool| if v { "1" } else { "0" };
-    l.set("app.battery", b(settings.pause_on_battery)).map_err(msg)?;
-    l.set("app.metered", b(settings.pause_on_metered)).map_err(msg)?;
-    let al = app.autolaunch();
-    let r = if settings.autostart { al.enable() } else { al.disable() };
-    r.map_err(|e| format!("could not change starting at login: {e}"))?;
-    restart(&app, false);
-    Ok(())
+    blocking(|| {
+        let l = Local::open(s.kosha.home()).map_err(msg)?;
+        let b = |v: bool| if v { "1" } else { "0" };
+        l.set("app.battery", b(settings.pause_on_battery)).map_err(msg)?;
+        l.set("app.metered", b(settings.pause_on_metered)).map_err(msg)?;
+        #[cfg(desktop)]
+        {
+            let al = app.autolaunch();
+            let r = if settings.autostart { al.enable() } else { al.disable() };
+            r.map_err(|e| format!("could not change starting at login: {e}"))?;
+        }
+        restart(&app, false);
+        Ok(())
+    })
 }
 
 #[tauri::command]
 async fn rename_device(s: St<'_>, name: String) -> Res<()> {
-    s.kosha.rename_device(&name).map_err(msg)?;
-    // Best effort: the new name reaches other devices with the next sync anyway.
-    let _ = s.kosha.hub.sync();
-    Ok(())
+    blocking(|| {
+        s.kosha.rename_device(&name).map_err(msg)?;
+        // Best effort: the new name reaches other devices with the next sync anyway.
+        let _ = s.kosha.hub.sync();
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -810,11 +1023,13 @@ struct CheckView {
 /// Read back a sample of stored packs now.
 #[tauri::command]
 async fn check_now(app: AppHandle, s: St<'_>) -> Res<CheckView> {
-    let r = s.kosha.verify(VerifyOptions { deep: false, sample: Some(16) }, &mut |_| true).map_err(msg)?;
-    let damaged = s.kosha.damaged_files().unwrap_or_default();
-    s.live.lock().unwrap().damaged = damaged;
-    publish(&app);
-    Ok(CheckView { packs_checked: r.packs_checked, packs_bad: r.packs_bad })
+    blocking(|| {
+        let r = s.kosha.verify(VerifyOptions { deep: false, sample: Some(16) }, &mut |_| true).map_err(msg)?;
+        let damaged = s.kosha.damaged_files().unwrap_or_default();
+        s.live.lock().unwrap().damaged = damaged;
+        publish(&app);
+        Ok(CheckView { packs_checked: r.packs_checked, packs_bad: r.packs_bad })
+    })
 }
 
 #[tauri::command]
@@ -822,23 +1037,41 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+/// Where Kosha keeps its state: the platform's data folder, or the app's private folder on a
+/// phone.
+fn home(app: &App) -> PathBuf {
+    #[cfg(mobile)]
+    if let Ok(p) = app.path().app_data_dir() {
+        return p;
+    }
+    let _ = app;
+    kosha_core::default_home()
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let hidden = std::env::args().any(|a| a == "--hidden");
-    let kosha = Arc::new(Kosha::open(&kosha_core::default_home()));
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main(app)))
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_notification::init())
-        .manage(Shared {
-            live: Mutex::new(Live { notified: notified_before(&kosha), ..Live::default() }),
-            kosha,
-            run: Mutex::new(None),
-        })
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])));
+    let builder = builder.plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_notification::init());
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(phone::init());
+    builder
         .setup(move |app| {
-            tray::setup(app)?;
-            if !hidden {
-                tray::show_main(app.handle());
+            let kosha = Arc::new(Kosha::open(&home(app)));
+            app.manage(Shared {
+                live: Mutex::new(Live { notified: notified_before(&kosha), ..Live::default() }),
+                kosha,
+                run: Mutex::new(None),
+            });
+            #[cfg(desktop)]
+            {
+                tray::setup(app)?;
+                if !std::env::args().any(|a| a == "--hidden") {
+                    tray::show_main(app.handle());
+                }
             }
             sync_soon(app.handle());
             Ok(())
@@ -853,6 +1086,12 @@ pub fn run() {
             qr_poll,
             qr_password,
             pick_folder,
+            browse_folders,
+            browse,
+            keep,
+            open_file,
+            storage_access,
+            ask_storage_access,
             folder_add,
             folder_save,
             folder_remove,

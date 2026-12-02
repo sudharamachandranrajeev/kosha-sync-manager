@@ -252,6 +252,44 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
     Ok(h.finalize().to_hex().to_string())
 }
 
+/// `name (2).ext`, `name (3).ext`, …: the first that is free beside `p`.
+fn free_name(p: &Path) -> PathBuf {
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    (2..)
+        .map(|i| p.with_file_name(format!("{stem} ({i}){ext}")))
+        .find(|c| c.symlink_metadata().is_err())
+        .expect("some name is free")
+}
+
+/// One line of a folder listing (see [`Kosha::list`]).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub name: String,
+    /// A sub-folder; its size, file count and last change cover everything under it.
+    pub dir: bool,
+    pub size: u64,
+    pub files: u64,
+    /// When the file was last changed (seconds since 1970).
+    pub changed: u64,
+    /// Device id of the device that wrote this version (files only).
+    pub device: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchReport {
+    /// Files written.
+    pub written: usize,
+    /// Files that were already there, unchanged.
+    pub already: usize,
+}
+
 fn conflict_name(target: &Path, device: &str) -> PathBuf {
     let stem = target
         .file_stem()
@@ -1218,15 +1256,113 @@ impl Kosha {
         if to.symlink_metadata().is_ok() {
             return Err(Error::Message(format!("{} already exists", to.display())));
         }
+        self.write_rows(&[(row, to.to_path_buf())])
+    }
+
+    /// What is in `dir` (`/`-separated, "" for the top) of folder `root`, read from the index
+    /// without downloading anything: sub-folders first, then files, each by name.
+    pub fn list(&self, root: &str, dir: &str) -> Result<Vec<Entry>> {
+        let dir = dir.trim_matches('/');
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut dirs: std::collections::BTreeMap<String, Entry> = Default::default();
+        let mut files = Vec::new();
+        for r in self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.root == root && r.deleted.is_none())
+        {
+            let Some(rest) = r.path.strip_prefix(&prefix) else {
+                continue;
+            };
+            let changed = (r.mtime_ns.max(0) / 1_000_000_000) as u64;
+            match rest.split_once('/') {
+                Some((sub, _)) => {
+                    let e = dirs.entry(sub.to_string()).or_insert_with(|| Entry {
+                        name: sub.into(),
+                        dir: true,
+                        size: 0,
+                        files: 0,
+                        changed: 0,
+                        device: String::new(),
+                    });
+                    e.size += r.size;
+                    e.files += 1;
+                    e.changed = e.changed.max(changed);
+                }
+                None => files.push(Entry {
+                    name: rest.into(),
+                    dir: false,
+                    size: r.size,
+                    files: 1,
+                    changed,
+                    device: r.device,
+                }),
+            }
+        }
+        files.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(dirs.into_values().chain(files).collect())
+    }
+
+    /// Save a copy of one file of folder `root`, or of everything under a sub-folder of it
+    /// (`path` "" is the whole folder), from storage. A file goes to `to`; a sub-folder fills
+    /// the folder `to`, keeping its layout. A copy already there with the same content is left
+    /// alone, and a different file in the way is never replaced: the copy goes beside it under
+    /// a free name.
+    pub fn fetch(&self, root: &str, path: &str, to: &Path) -> Result<FetchReport> {
+        let path = path.trim_matches('/');
+        let under = format!("{path}/");
+        let mut report = FetchReport::default();
+        let mut todo = Vec::new();
+        let rows: Vec<FileRow> = self
+            .hub
+            .files()?
+            .into_values()
+            .filter(|r| r.root == root && r.deleted.is_none())
+            .filter(|r| path.is_empty() || r.path == path || r.path.starts_with(&under))
+            .collect();
+        if rows.is_empty() {
+            return Err(Error::Message(format!("{root}/{path} is not in the index")));
+        }
+        for r in &rows {
+            let target = if r.path == path {
+                to.to_path_buf()
+            } else {
+                let rel = if path.is_empty() {
+                    &r.path[..]
+                } else {
+                    &r.path[under.len()..]
+                };
+                safe_join(to, rel)
+                    .ok_or_else(|| Error::Message(format!("{} is not a safe path", r.path)))?
+            };
+            let target = match target.symlink_metadata() {
+                Err(_) => target,
+                Ok(m) if m.is_file() && hash_file(&target).is_ok_and(|h| h == r.hash) => {
+                    report.already += 1;
+                    continue;
+                }
+                Ok(_) => free_name(&target),
+            };
+            todo.push((r, target));
+        }
+        self.write_rows(&todo)?;
+        report.written = todo.len();
+        Ok(report)
+    }
+
+    /// Write each row's contents to its path (which must not exist), sharing one pack cache.
+    fn write_rows(&self, rows: &[(&FileRow, PathBuf)]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
         let keys = self.keys()?;
         let td = self.storage()?;
         let packs = self.hub.packs()?;
-        let parent = to
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let tmp = parent.join(format!("{TMP_PREFIX}{}", crate::random_id()));
         let mut fetch = Fetcher {
             td: &td,
             packs: &packs,
@@ -1234,12 +1370,21 @@ impl Kosha {
             cache: VecDeque::new(),
             fetched: 0,
         };
-        let r =
-            fetch_to(&keys, &mut fetch, row, &tmp).and_then(|()| Ok(std::fs::rename(&tmp, to)?));
-        if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+        for (row, to) in rows {
+            let parent = to
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let tmp = parent.join(format!("{TMP_PREFIX}{}", crate::random_id()));
+            let r = fetch_to(&keys, &mut fetch, row, &tmp)
+                .and_then(|()| Ok(std::fs::rename(&tmp, to)?));
+            if r.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return r;
+            }
         }
-        r
+        Ok(())
     }
 
     /// Forget versions and deletions older than the retention window, then remove packs that

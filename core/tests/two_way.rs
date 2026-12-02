@@ -364,6 +364,41 @@ fn two_devices_sync_both_ways() {
     assert_eq!(events, [true]);
     b.pause_until(0).unwrap();
 
+    // Browsing reads the index; a file or a whole sub-folder can be saved anywhere.
+    let top = b.list(&root, "").unwrap();
+    assert!(top.iter().any(|e| e.dir && e.name == "live"), "{top:?}");
+    let live = b.list(&root, "live/").unwrap();
+    assert!(
+        live.iter()
+            .any(|e| !e.dir && e.name == "once.txt" && e.size == 8 && !e.device.is_empty()),
+        "{live:?}"
+    );
+    let kept = tmp.path().join("kept");
+    let r = b
+        .fetch(&root, "live/once.txt", &kept.join("one.txt"))
+        .unwrap();
+    assert_eq!(r.written, 1);
+    assert_eq!(std::fs::read(kept.join("one.txt")).unwrap(), b"one pass");
+    let n = live.iter().filter(|e| !e.dir).count();
+    let r = b.fetch(&root, "live", &kept.join("live")).unwrap();
+    assert_eq!((r.written, r.already), (n, 0));
+    assert_eq!(
+        std::fs::read(kept.join("live/once.txt")).unwrap(),
+        b"one pass"
+    );
+    // Again: nothing to do. A different file in the way is kept; the copy goes beside it.
+    let r = b.fetch(&root, "live", &kept.join("live")).unwrap();
+    assert_eq!((r.written, r.already), (0, n));
+    std::fs::write(kept.join("one.txt"), b"mine").unwrap();
+    b.fetch(&root, "live/once.txt", &kept.join("one.txt"))
+        .unwrap();
+    assert_eq!(std::fs::read(kept.join("one.txt")).unwrap(), b"mine");
+    assert_eq!(
+        std::fs::read(kept.join("one (2).txt")).unwrap(),
+        b"one pass"
+    );
+    assert!(b.fetch(&root, "no/such", &kept.join("x")).is_err());
+
     // Past the retention window, old versions and deletions go; unused packs are marked first
     // and removed only by a later clean-up. Everything live still comes down intact.
     let later = kosha_core::now_secs() + RETENTION + 1;

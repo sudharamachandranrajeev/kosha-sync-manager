@@ -26,6 +26,30 @@ export interface FolderView extends Folder {
   exists: boolean
 }
 
+export interface BrowseFolder {
+  root: string
+  files: number
+  size: number
+  /** Synced on this device. */
+  here: boolean
+}
+
+export interface Entry {
+  name: string
+  dir: boolean
+  size: number
+  files: number
+  changed: number
+  /** The device that made this version (files only). */
+  from: string
+}
+
+export interface Kept {
+  written: number
+  already: number
+  place: string
+}
+
 export interface Need {
   kind: 'failed' | 'held' | 'conflicts' | 'damaged' | 'missing'
   root: string
@@ -44,6 +68,7 @@ export interface Overview {
   paused: string | null
   pausedUntil: number | null
   lastContact: number | null
+  phone: boolean
 }
 
 export interface QrView {
@@ -138,6 +163,12 @@ export const api = {
   pause: (minutes: number) => invoke<void>('pause', { minutes }),
   checkNow: () => invoke<{ packsChecked: number; packsBad: string[] }>('check_now'),
   quit: () => invoke<void>('quit_app'),
+  browseFolders: () => invoke<BrowseFolder[]>('browse_folders'),
+  browse: (root: string, dir: string) => invoke<Entry[]>('browse', { root, dir }),
+  keep: (root: string, path: string) => invoke<Kept>('keep', { root, path }),
+  openFile: (root: string, path: string) => invoke<void>('open_file', { root, path }),
+  storageAccess: () => invoke<{ granted: boolean }>('storage_access'),
+  askStorageAccess: () => invoke<void>('ask_storage_access'),
 }
 
 /** An error from a command, as a sentence. */
