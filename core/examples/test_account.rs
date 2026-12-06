@@ -34,6 +34,7 @@ fn main() -> kosha_core::Result<()> {
         mode: Mode::Both,
         rules: Vec::new(),
         paused: false,
+        ..Default::default()
     })?;
     k.rename_device("test laptop")?;
     let f = k.my_folders()?.remove(0);

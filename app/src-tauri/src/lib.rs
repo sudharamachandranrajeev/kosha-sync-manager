@@ -562,7 +562,15 @@ async fn folder_add(app: AppHandle, s: St<'_>, root: String, path: String, mode:
             return Err(format!("this computer already has a folder named '{root}'"));
         }
         s.kosha
-            .set_folder(FolderRow { device: String::new(), root, path, mode, rules: Vec::new(), paused: false })
+            .set_folder(FolderRow {
+                device: String::new(),
+                root,
+                path,
+                mode,
+                rules: Vec::new(),
+                paused: false,
+                ..Default::default()
+            })
             .map_err(msg)?;
         restart(&app, false);
         Ok(())
@@ -993,8 +1001,70 @@ async fn save_settings(app: AppHandle, s: St<'_>, settings: Settings) -> Res<()>
             let r = if settings.autostart { al.enable() } else { al.disable() };
             r.map_err(|e| format!("could not change starting at login: {e}"))?;
         }
+        #[cfg(target_os = "android")]
+        background_job(&app, false);
         restart(&app, false);
         Ok(())
+    })
+}
+
+/// Android: (re)schedule the background job with the waiting rules from Settings, and the first
+/// time, ask to show "Kosha needs you" notifications.
+#[cfg(target_os = "android")]
+fn background_job(app: &AppHandle, starting: bool) {
+    let k = &app.state::<Shared>().kosha;
+    if let Err(e) = phone::schedule(app, setting(k, "metered", true), setting(k, "battery", false)) {
+        app.state::<Shared>().live.lock().unwrap().fail(
+            "",
+            format!("could not schedule background syncing: {e}"),
+            false,
+        );
+    }
+    if starting {
+        use tauri_plugin_notification::PermissionState;
+        let n = app.notification();
+        if matches!(n.permission_state(), Ok(PermissionState::Prompt | PermissionState::PromptWithRationale)) {
+            let _ = n.request_permission();
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackgroundView {
+    /// Background syncing exists here (a phone).
+    phone: bool,
+    /// Android's battery saving leaves it alone.
+    exempt: bool,
+    last_pass: Option<u64>,
+}
+
+#[tauri::command]
+async fn background(app: AppHandle) -> Res<BackgroundView> {
+    blocking(|| {
+        #[cfg(target_os = "android")]
+        {
+            let b = phone::background(&app)?;
+            Ok(BackgroundView { phone: true, exempt: b.exempt, last_pass: b.last_pass })
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = &app;
+            Ok(BackgroundView { phone: false, exempt: true, last_pass: None })
+        }
+    })
+}
+
+#[tauri::command]
+async fn ask_background(app: AppHandle) -> Res<()> {
+    blocking(|| {
+        #[cfg(target_os = "android")]
+        return phone::ask_background(&app);
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = &app;
+            Ok(())
+        }
     })
 }
 
@@ -1037,9 +1107,19 @@ fn quit_app(app: AppHandle) {
     quit(&app);
 }
 
+/// The engine, one per process: on a phone the window and the background job may run in the
+/// same process, and they share it.
+static ENGINE: std::sync::OnceLock<Arc<Kosha>> = std::sync::OnceLock::new();
+
+fn engine(home: &Path) -> Arc<Kosha> {
+    ENGINE.get_or_init(|| Arc::new(Kosha::open(home))).clone()
+}
+
 /// Where Kosha keeps its state: the platform's data folder, or the app's private folder on a
 /// phone.
 fn home(app: &App) -> PathBuf {
+    // On Android this is the app's data folder, the same one the background job opens
+    // (SyncWorker.kt passes `dataDir`).
     #[cfg(mobile)]
     if let Ok(p) = app.path().app_data_dir() {
         return p;
@@ -1060,7 +1140,7 @@ pub fn run() {
     let builder = builder.plugin(phone::init());
     builder
         .setup(move |app| {
-            let kosha = Arc::new(Kosha::open(&home(app)));
+            let kosha = engine(&home(app));
             app.manage(Shared {
                 live: Mutex::new(Live { notified: notified_before(&kosha), ..Live::default() }),
                 kosha,
@@ -1072,6 +1152,12 @@ pub fn run() {
                 if !std::env::args().any(|a| a == "--hidden") {
                     tray::show_main(app.handle());
                 }
+            }
+            #[cfg(target_os = "android")]
+            {
+                // Not on the main thread: these wait for answers from Android's side.
+                let app = app.handle().clone();
+                std::thread::spawn(move || background_job(&app, true));
             }
             sync_soon(app.handle());
             Ok(())
@@ -1092,6 +1178,8 @@ pub fn run() {
             open_file,
             storage_access,
             ask_storage_access,
+            background,
+            ask_background,
             folder_add,
             folder_save,
             folder_remove,
@@ -1145,6 +1233,7 @@ mod tests {
             mode: Mode::Both,
             rules: Vec::new(),
             paused: false,
+            ..Default::default()
         };
         assert_eq!(inside(&f, "").unwrap(), PathBuf::from("/home/me/Docs"));
         assert_eq!(inside(&f, "/a/b/").unwrap(), PathBuf::from("/home/me/Docs/a/b"));

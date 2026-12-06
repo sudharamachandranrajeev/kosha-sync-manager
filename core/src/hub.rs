@@ -99,13 +99,17 @@ pub enum Mode {
     Send,
     /// Only take changes made elsewhere.
     Receive,
-    /// Leave this part alone.
+    /// A camera roll: send new and changed files, and nothing else. Deleting here leaves the
+    /// copy in Kosha, and a file deleted elsewhere is not sent again.
+    Upload,
+    /// Leave this part alone. A mode from a newer Kosha reads as this.
+    #[serde(other)]
     Off,
 }
 
 impl Mode {
     pub fn sends(self) -> bool {
-        matches!(self, Mode::Both | Mode::Send)
+        matches!(self, Mode::Both | Mode::Send | Mode::Upload)
     }
     pub fn receives(self) -> bool {
         matches!(self, Mode::Both | Mode::Receive)
@@ -120,7 +124,7 @@ pub struct Rule {
 }
 
 /// One folder on one device.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderRow {
     pub device: String,
@@ -135,9 +139,47 @@ pub struct FolderRow {
     pub rules: Vec<Rule>,
     #[serde(default)]
     pub paused: bool,
+    /// Files changed before this time (seconds since 1970) that Kosha has never seen are left
+    /// out: "only photos from now on".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
+    /// Sync only on an unmetered network (Wi-Fi).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wifi_only: bool,
+    /// Sync only while the device is charging.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub charging_only: bool,
+}
+
+/// The network and power right now, for folders that sync only on Wi-Fi or a charger.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Conditions {
+    pub metered: bool,
+    pub on_battery: bool,
+}
+
+impl Conditions {
+    /// As this computer sees them (a phone's background job is told them by Android instead).
+    pub fn now() -> Conditions {
+        Conditions {
+            metered: crate::power::metered(),
+            on_battery: crate::power::on_battery(),
+        }
+    }
 }
 
 impl FolderRow {
+    /// Why this folder waits under `now`, if it does.
+    pub fn waits(&self, now: Conditions) -> Option<&'static str> {
+        if self.wifi_only && now.metered {
+            Some("waiting for Wi-Fi")
+        } else if self.charging_only && now.on_battery {
+            Some("waiting for a charger")
+        } else {
+            None
+        }
+    }
+
     /// The mode for `path`: the rule for the longest matching path, else the folder's mode.
     pub fn mode_for(&self, path: &str) -> Mode {
         self.rules
@@ -593,9 +635,35 @@ mod tests {
                     mode: Mode::Send,
                 },
             ],
-            paused: false,
+            ..Default::default()
         };
         assert_eq!(folder.mode_for("src/a.rs"), Mode::Both);
+        // Rules about the network and power.
+        let phone = FolderRow {
+            wifi_only: true,
+            charging_only: true,
+            ..Default::default()
+        };
+        let wifi = Conditions::default();
+        assert_eq!(phone.waits(wifi), None);
+        let data = Conditions {
+            metered: true,
+            on_battery: false,
+        };
+        assert_eq!(phone.waits(data), Some("waiting for Wi-Fi"));
+        let battery = Conditions {
+            metered: false,
+            on_battery: true,
+        };
+        assert_eq!(phone.waits(battery), Some("waiting for a charger"));
+        // A mode from a newer Kosha reads as Off; the new fields are optional when read.
+        let old: FolderRow =
+            serde_json::from_str(r#"{"device":"d","root":"r","path":"/p","mode":"sideways"}"#)
+                .unwrap();
+        assert_eq!(
+            (old.mode, old.since, old.wifi_only),
+            (Mode::Off, None, false)
+        );
         assert_eq!(folder.mode_for("build"), Mode::Off);
         assert_eq!(folder.mode_for("build/x.o"), Mode::Off);
         assert_eq!(folder.mode_for("build/keep/a"), Mode::Send);

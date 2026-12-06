@@ -169,6 +169,8 @@ export const api = {
   openFile: (root: string, path: string) => invoke<void>('open_file', { root, path }),
   storageAccess: () => invoke<{ granted: boolean }>('storage_access'),
   askStorageAccess: () => invoke<void>('ask_storage_access'),
+  background: () => invoke<{ phone: boolean; exempt: boolean; lastPass: number | null }>('background'),
+  askBackground: () => invoke<void>('ask_background'),
 }
 
 /** An error from a command, as a sentence. */

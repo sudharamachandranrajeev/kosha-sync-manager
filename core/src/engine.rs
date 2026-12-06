@@ -582,6 +582,12 @@ impl Kosha {
             let d = disk.get(path);
             let b = bases.get(path);
             let row = index.get(path).map(|(_, r)| r);
+            // "Only from now on": an older file Kosha has never seen stays out.
+            if let (Some(since), Some(d), None, None) = (folder.since, d, b, row)
+                && d.mtime < since as i64 * 1_000_000_000
+            {
+                continue;
+            }
             let live = row.filter(|r| r.deleted.is_none());
             let here_changed = match (d, b) {
                 (Some(d), Some(b)) if d.size == b.size && d.mtime == b.mtime_ns => false,
@@ -661,7 +667,10 @@ impl Kosha {
             } else if here_deleted && live.is_none() {
                 forget.push(path.clone());
             } else if here_deleted {
-                if mode.sends() {
+                if mode == Mode::Upload {
+                    // Deleting a photo here leaves the copy in Kosha.
+                    forget.push(path.clone());
+                } else if mode.sends() {
                     delete_there.push(path.clone());
                 } else if mode.receives() {
                     receive.push((live.unwrap().clone(), Get::Into(None)));
@@ -673,6 +682,8 @@ impl Kosha {
             } else if there_deleted {
                 if mode.receives() {
                     trash_here.push((path.clone(), *d.unwrap()));
+                } else if mode == Mode::Upload {
+                    // Deleted elsewhere and unchanged here: not sent again, and kept here.
                 } else if mode.sends() {
                     send.push(path.clone());
                 }
@@ -1632,6 +1643,7 @@ impl FolderRow {
             mode,
             rules: Vec::new(),
             paused: false,
+            ..Default::default()
         }
     }
 

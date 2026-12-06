@@ -53,6 +53,7 @@ fn damaged_packs_are_mended_from_an_intact_copy() {
         mode: Mode::Both,
         rules: Vec::new(),
         paused: false,
+        ..Default::default()
     };
     std::fs::create_dir_all(&da).unwrap();
     a.set_folder(folder(&da)).unwrap();

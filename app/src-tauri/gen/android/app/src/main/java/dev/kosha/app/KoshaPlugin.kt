@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.Settings
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
@@ -19,6 +20,12 @@ import java.io.File
 @InvokeArg
 class OpenArgs {
     lateinit var path: String
+}
+
+@InvokeArg
+class ScheduleArgs {
+    var unmetered: Boolean = true
+    var charging: Boolean = false
 }
 
 /**
@@ -71,5 +78,40 @@ class KoshaPlugin(private val activity: Activity) : Plugin(activity) {
         } catch (e: ActivityNotFoundException) {
             invoke.reject("No app on this phone can open ${file.name}.")
         }
+    }
+
+    /** Start, or change the rules of, the background job. */
+    @Command
+    fun schedule(invoke: Invoke) {
+        val a = invoke.parseArgs(ScheduleArgs::class.java)
+        SyncWorker.schedule(activity.applicationContext, a.unmetered, a.charging)
+        invoke.resolve()
+    }
+
+    /** Whether Android's battery saving leaves the background job alone, and when it last ran. */
+    @Command
+    fun background(invoke: Invoke) {
+        val power = activity.getSystemService(PowerManager::class.java)
+        val r = JSObject()
+        r.put("exempt", power.isIgnoringBatteryOptimizations(activity.packageName))
+        val last = activity.getSharedPreferences("kosha", android.content.Context.MODE_PRIVATE)
+            .getLong("last_pass", 0)
+        if (last > 0) r.put("lastPass", last)
+        invoke.resolve(r)
+    }
+
+    /** Android's own question: let Kosha run in the background without battery limits. */
+    @Command
+    fun askBackground(invoke: Invoke) {
+        val ask = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:" + activity.packageName),
+        )
+        try {
+            activity.startActivity(ask)
+        } catch (e: ActivityNotFoundException) {
+            activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+        invoke.resolve()
     }
 }

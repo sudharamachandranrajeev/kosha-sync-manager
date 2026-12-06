@@ -46,3 +46,116 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, path: &Path) -> Result<(), String> {
     }
     handle(app).run_mobile_plugin::<()>("open", Args { path }).map_err(|e| e.to_string())
 }
+
+/// Start, or change the rules of, the background job: every 15 minutes, on any network or
+/// only unmetered ones, any time or only while charging.
+pub fn schedule<R: Runtime>(app: &AppHandle<R>, unmetered: bool, charging: bool) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Args {
+        unmetered: bool,
+        charging: bool,
+    }
+    handle(app).run_mobile_plugin::<()>("schedule", Args { unmetered, charging }).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Background {
+    /// Android's battery saving leaves the job alone.
+    pub exempt: bool,
+    /// When the background job last finished a pass (seconds since 1970).
+    #[serde(default)]
+    pub last_pass: Option<u64>,
+}
+
+pub fn background<R: Runtime>(app: &AppHandle<R>) -> Result<Background, String> {
+    handle(app).run_mobile_plugin("background", ()).map_err(|e| e.to_string())
+}
+
+pub fn ask_background<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    handle(app).run_mobile_plugin::<()>("askBackground", ()).map_err(|e| e.to_string())
+}
+
+// ---- The background job's way in (KoshaNative.kt) ----
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use jni::JNIEnv;
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::jstring;
+use kosha_core::engine::Kosha;
+use kosha_core::run::RunEvent;
+
+/// Set when Android ends the job; the pass stops at the next file.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[derive(Serialize)]
+struct Pass {
+    /// The server was reached.
+    reached: bool,
+    /// What needs the person, for a notification.
+    needs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+/// One sync pass over every folder, then what needs the person.
+fn pass(k: &Kosha) -> Pass {
+    STOP.store(false, Ordering::Relaxed);
+    let mut needs = Vec::new();
+    let reached = k.sync_once(&STOP, &mut |e| match e {
+        RunEvent::Failed { root, error } if !error.is_offline() => needs.push(if root.is_empty() {
+            format!("Kosha could not sync: {error}")
+        } else {
+            format!("{root} could not sync: {error}")
+        }),
+        RunEvent::Synced { root, report } if report.held_deletes > 0 => needs.push(format!(
+            "Kosha held {} in {root}: {}.",
+            crate::plural(report.held_deletes, "deletion", "deletions"),
+            report.held_reason.as_deref().unwrap_or("too many at once")
+        )),
+        _ => {}
+    });
+    for f in k.my_folders().unwrap_or_default() {
+        let n = kosha_core::manage::conflicts(Path::new(&f.path)).len() as u64;
+        if n > 0 {
+            needs.push(format!("{} in {} changed on two devices.", crate::plural(n, "file", "files"), f.root));
+        }
+    }
+    if let Ok(d) = k.damaged_files()
+        && !d.is_empty()
+    {
+        needs.push(format!("{} damaged in storage.", crate::plural(d.len() as u64, "file is", "files are")));
+    }
+    Pass { reached, needs, error: None }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kosha_app_KoshaNative_syncOnce<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    context: JObject<'l>,
+    home: JString<'l>,
+) -> jstring {
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Pass, String> {
+        let home: String = env.get_string(&home).map_err(|e| e.to_string())?.into();
+        // Without the window, the keyring needs the job's own Android context.
+        let ctx = android_native_keyring_store::AndroidContext::new(&mut env, &context).map_err(|e| e.to_string())?;
+        let store = android_native_keyring_store::Store::new_with_context(ctx, Default::default())
+            .map_err(|e| e.to_string())?;
+        kosha_core::hub::use_android_keyring(store);
+        Ok(pass(&crate::engine(Path::new(&home))))
+    }));
+    let out = match run {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => Pass { reached: false, needs: Vec::new(), error: Some(e) },
+        Err(_) => Pass { reached: false, needs: Vec::new(), error: Some("the sync pass crashed".into()) },
+    };
+    let text = serde_json::to_string(&out).unwrap_or_default();
+    env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kosha_app_KoshaNative_stop<'l>(_env: JNIEnv<'l>, _class: JClass<'l>) {
+    STOP.store(true, Ordering::Relaxed);
+}

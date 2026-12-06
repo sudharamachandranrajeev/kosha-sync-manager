@@ -86,6 +86,7 @@ fn two_devices_sync_both_ways() {
             mode: Mode::Both,
             rules: Vec::new(),
             paused: false,
+            ..Default::default()
         })
         .unwrap();
     }
@@ -517,6 +518,7 @@ fn two_devices_random_soak() {
             mode: Mode::Both,
             rules: Vec::new(),
             paused: false,
+            ..Default::default()
         })
         .unwrap();
     }

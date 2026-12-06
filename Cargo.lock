@@ -2389,6 +2389,8 @@ dependencies = [
 name = "kosha-app"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "android-native-keyring-store",
+ "jni 0.21.1",
  "kosha-core",
  "qrcode",
  "serde",

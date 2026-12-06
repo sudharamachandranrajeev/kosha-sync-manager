@@ -43,6 +43,15 @@
     })
 
   let name = $state('')
+  let bg = $state<{ phone: boolean; exempt: boolean; lastPass: number | null } | null>(null)
+
+  async function lookAtBackground() {
+    try {
+      bg = await api.background()
+    } catch (e) {
+      error = why(e)
+    }
+  }
 
   const rename = () =>
     run(async () => {
@@ -51,9 +60,13 @@
       return 'Renamed. Other devices see the new name after their next sync.'
     })
 
-  onMount(async () => {
-    s = await api.settings()
-    name = s.deviceName
+  onMount(() => {
+    api.settings().then((v) => ((s = v), (name = v.deviceName)))
+    lookAtBackground()
+    // Coming back from Android's battery question: look again.
+    const again = () => document.visibilityState === 'visible' && lookAtBackground()
+    document.addEventListener('visibilitychange', again)
+    return () => document.removeEventListener('visibilitychange', again)
   })
 </script>
 
@@ -77,13 +90,40 @@
 </div>
 {#if o.pausedUntil}<p class="soft">Paused until {new Date(o.pausedUntil * 1000).toLocaleString()}.</p>{/if}
 {#if s}
-  <label class="check"
-    ><input type="checkbox" bind:checked={s.pauseOnMetered} onchange={save} /> Wait while on a metered connection (a phone
-    hotspot)</label
-  >
-  <label class="check"
-    ><input type="checkbox" bind:checked={s.pauseOnBattery} onchange={save} /> Wait while on battery</label
-  >
+  {#if o.phone}
+    <label class="check"
+      ><input type="checkbox" bind:checked={s.pauseOnMetered} onchange={save} /> Sync only on Wi-Fi (not on mobile data)</label
+    >
+    <label class="check"
+      ><input type="checkbox" bind:checked={s.pauseOnBattery} onchange={save} /> Sync only while charging</label
+    >
+  {:else}
+    <label class="check"
+      ><input type="checkbox" bind:checked={s.pauseOnMetered} onchange={save} /> Wait while on a metered connection (a
+      phone hotspot)</label
+    >
+    <label class="check"
+      ><input type="checkbox" bind:checked={s.pauseOnBattery} onchange={save} /> Wait while on battery</label
+    >
+  {/if}
+
+  {#if bg?.phone}
+    <h2>In the background</h2>
+    <p>
+      Kosha syncs about every 15 minutes, with the app closed.
+      {#if bg.lastPass}Last time: {ago(bg.lastPass)}.{:else}It has not run in the background yet.{/if}
+    </p>
+    {#if bg.exempt}
+      <p class="soft">Android's battery saving leaves Kosha alone.</p>
+    {:else}
+      <p>Android may delay or stop Kosha to save battery. Allowing it keeps syncing on time.</p>
+      <button onclick={() => run(() => api.askBackground())}>Allow Kosha in the background</button>
+    {/if}
+    <p class="soft">
+      Some phones (Xiaomi, Samsung, Huawei, OnePlus and others) have battery settings of their own. If syncing stops while
+      the app is closed, set Kosha to "No restrictions" or "Don't optimise" there too.
+    </p>
+  {/if}
 
   <h2>This device</h2>
   <p class="soft">Other devices use this name when they show where a change came from.</p>

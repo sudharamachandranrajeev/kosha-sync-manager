@@ -21,8 +21,8 @@ Account and storage:
   kosha status
 
 Folders on this device:
-  kosha folder add <name> <path> [both|send|receive]
-  kosha folder rule <name> <path-in-folder> both|send|receive|off
+  kosha folder add <name> <path> [both|send|receive|upload]
+  kosha folder rule <name> <path-in-folder> both|send|receive|upload|off
   kosha folder unrule <name> <path-in-folder>
   kosha folder pause <name> | resume <name> | remove <name>
   kosha folder list                      every device's folders
@@ -164,9 +164,10 @@ fn mode(s: &str) -> Result<Mode, Error> {
         "both" => Ok(Mode::Both),
         "send" => Ok(Mode::Send),
         "receive" => Ok(Mode::Receive),
+        "upload" => Ok(Mode::Upload),
         "off" => Ok(Mode::Off),
         _ => Err(Error::Message(format!(
-            "'{s}' is not one of both, send, receive, off"
+            "'{s}' is not one of both, send, receive, upload, off"
         ))),
     }
 }
@@ -176,6 +177,7 @@ fn mode_name(m: Mode) -> &'static str {
         Mode::Both => "both ways",
         Mode::Send => "send only",
         Mode::Receive => "receive only",
+        Mode::Upload => "upload (camera)",
         Mode::Off => "off",
     }
 }
@@ -237,6 +239,7 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
                 mode: m,
                 rules: Vec::new(),
                 paused: false,
+                ..Default::default()
             })?;
             println!(
                 "Added '{}' at {} ({}). `kosha sync` or `kosha run` to start.",
