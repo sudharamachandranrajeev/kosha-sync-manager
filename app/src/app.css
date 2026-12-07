@@ -205,3 +205,10 @@ th {
   background: var(--accent);
   color: white;
 }
+
+label.check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 8px 0;
+}

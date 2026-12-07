@@ -26,7 +26,7 @@ use kosha_core::manage::{self, Conflict, Keep, Trashed};
 use kosha_core::run::{RunEvent, RunOptions};
 use kosha_core::teldrive::{Login, TelegramLogin};
 use kosha_core::{Error, now_secs};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{App, AppHandle, Emitter, Manager};
 #[cfg(desktop)]
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -56,6 +56,8 @@ struct Live {
     /// Folder name → (deletions held, why).
     held: BTreeMap<String, (u64, String)>,
     damaged: Vec<String>,
+    /// Folder name → why it waits by its own rule ("waiting for Wi-Fi").
+    waiting: BTreeMap<String, &'static str>,
     /// Folder name → conflict copies in it, counted after each sync.
     conflicts: BTreeMap<String, usize>,
     /// What has already been notified, so nothing is said twice.
@@ -121,6 +123,7 @@ struct FolderView {
     last_synced: Option<u64>,
     conflicts: usize,
     exists: bool,
+    waiting: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -196,7 +199,8 @@ fn overview(s: &Shared) -> Overview {
             });
         }
         let (files, bytes) = sizes.get(&f.root).copied().unwrap_or_default();
-        folders.push(FolderView { row: f, files, bytes, last_synced, conflicts, exists });
+        let waiting = live.waiting.get(&f.root).copied();
+        folders.push(FolderView { row: f, files, bytes, last_synced, conflicts, exists, waiting });
     }
     if let Some(e) = live.failures.get("") {
         if serious(e, last_contact) {
@@ -348,6 +352,7 @@ fn on_event(app: &AppHandle, e: RunEvent) {
             RunEvent::Syncing { root } => live.syncing = Some(root.to_string()),
             RunEvent::Synced { root, report } => {
                 live.syncing = None;
+                live.waiting.remove(root);
                 live.failures.remove(root);
                 live.failures.remove("");
                 if !report.failed.is_empty() {
@@ -370,6 +375,9 @@ fn on_event(app: &AppHandle, e: RunEvent) {
                 live.fail(root, error.to_string(), error.is_offline());
             }
             RunEvent::Paused(why) => live.paused = why.map(str::to_string),
+            RunEvent::Waiting { root, why } => {
+                live.waiting.insert(root.to_string(), why);
+            }
             RunEvent::Cleaned(_) | RunEvent::Checked(_) => {}
         }
     }
@@ -544,15 +552,81 @@ async fn pick_folder(app: AppHandle) -> Option<String> {
     })
 }
 
-/// On a phone, folders are chosen inside the window (see `phone_dirs`).
+/// On a phone, folders are chosen inside the window (see `list_dirs`).
 #[cfg(mobile)]
 #[tauri::command]
 async fn pick_folder() -> Option<String> {
     blocking(|| None)
 }
 
+/// The top of the phone's shared storage (the folder holding DCIM and Download), once Kosha
+/// may read it.
+#[cfg(target_os = "android")]
+fn phone_storage(app: &AppHandle) -> Res<PathBuf> {
+    let st = phone::storage(app)?;
+    if !st.granted {
+        return Err("Kosha needs \"All files access\" to sync a folder on this phone. Turn it on first.".into());
+    }
+    st.downloads.parent().map(Path::to_path_buf).ok_or_else(|| "no shared storage on this phone".into())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Dirs {
+    path: String,
+    /// `None` at the top: the chooser goes no higher.
+    parent: Option<String>,
+    dirs: Vec<String>,
+    /// The phone's camera folder, if it has one.
+    camera: Option<String>,
+}
+
+/// The sub-folders of `path` (or of the top), for choosing a folder inside the window.
 #[tauri::command]
-async fn folder_add(app: AppHandle, s: St<'_>, root: String, path: String, mode: Mode) -> Res<()> {
+async fn list_dirs(app: AppHandle, path: Option<String>) -> Res<Dirs> {
+    blocking(|| {
+        #[cfg(target_os = "android")]
+        let top = phone_storage(&app)?;
+        #[cfg(not(target_os = "android"))]
+        let top = app.path().home_dir().map_err(|e| e.to_string())?;
+        let here = match path {
+            Some(p) if Path::new(&p).starts_with(&top) && !p.split(['/', '\\']).any(|c| c == "..") => PathBuf::from(p),
+            _ => top.clone(),
+        };
+        let mut dirs: Vec<String> = std::fs::read_dir(&here)
+            .map_err(|e| format!("cannot open {}: {e}", here.display()))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        dirs.sort_by_key(|n| n.to_lowercase());
+        let parent = (here != top).then(|| here.parent().map(|p| p.to_string_lossy().into_owned())).flatten();
+        let camera =
+            Some(top.join("DCIM").join("Camera")).filter(|c| c.is_dir()).map(|c| c.to_string_lossy().into_owned());
+        Ok(Dirs { path: here.to_string_lossy().into_owned(), parent, dirs, camera })
+    })
+}
+
+/// Rules a folder can have besides its direction.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct FolderOptions {
+    /// Leave out files from before now ("only new photos").
+    from_now: bool,
+    wifi_only: bool,
+    charging_only: bool,
+}
+
+#[tauri::command]
+async fn folder_add(
+    app: AppHandle,
+    s: St<'_>,
+    root: String,
+    path: String,
+    mode: Mode,
+    options: Option<FolderOptions>,
+) -> Res<()> {
     blocking(|| {
         let root = root.trim().to_string();
         if root.is_empty() {
@@ -561,14 +635,18 @@ async fn folder_add(app: AppHandle, s: St<'_>, root: String, path: String, mode:
         if s.kosha.my_folders().map_err(msg)?.iter().any(|f| f.root == root) {
             return Err(format!("this computer already has a folder named '{root}'"));
         }
+        #[cfg(target_os = "android")]
+        phone_storage(&app)?;
+        let o = options.unwrap_or_default();
         s.kosha
             .set_folder(FolderRow {
                 device: String::new(),
                 root,
                 path,
                 mode,
-                rules: Vec::new(),
-                paused: false,
+                since: o.from_now.then(now_secs),
+                wifi_only: o.wifi_only,
+                charging_only: o.charging_only,
                 ..Default::default()
             })
             .map_err(msg)?;
@@ -585,6 +663,9 @@ async fn folder_save(app: AppHandle, s: St<'_>, folder: FolderRow) -> Res<()> {
         f.mode = folder.mode;
         f.rules = folder.rules;
         f.paused = folder.paused;
+        f.since = folder.since;
+        f.wifi_only = folder.wifi_only;
+        f.charging_only = folder.charging_only;
         s.kosha.set_folder(f).map_err(msg)?;
         restart(&app, false);
         Ok(())
@@ -1172,6 +1253,7 @@ pub fn run() {
             qr_poll,
             qr_password,
             pick_folder,
+            list_dirs,
             browse_folders,
             browse,
             keep,

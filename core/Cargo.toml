@@ -3,6 +3,7 @@ name = "kosha-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Kosha's engine: encrypted packs on Telegram (through teldrive), the file index in a Brahma account"
 
 [dependencies]

@@ -160,12 +160,6 @@
 <button disabled={busy} onclick={check}>{busy ? 'Checking…' : 'Check stored data now'}</button>
 
 <style>
-  .check {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-    margin: 8px 0;
-  }
   .note {
     color: var(--ok);
   }

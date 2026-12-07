@@ -2,7 +2,7 @@
   // First run, step by step: sign in to Brahma, connect storage, add the first folder.
   // Storage is already connected when another device did it, so that step is skipped.
   import { onDestroy } from 'svelte'
-  import { api, why, modeText, type Mode, type Overview, type QrView } from './api'
+  import { api, why, modeText, type Dirs, type Mode, type Overview, type QrView } from './api'
 
   let { o, refresh, done, cancel }: { o: Overview; refresh: () => Promise<void>; done: () => void; cancel: (() => void) | null } =
     $props()
@@ -29,6 +29,11 @@
   let root = $state('')
   let path = $state('')
   let mode = $state<Mode>('both')
+  let fromNow = $state(false)
+  let wifiOnly = $state(false)
+  let chargingOnly = $state(false)
+  // A phone has no folder dialog: folders are chosen here, one level at a time.
+  let dirs = $state<Dirs | null>(null)
 
   const step = $derived(!o.signedIn ? 'brahma' : o.storage === null ? 'storage' : 'folder')
 
@@ -89,17 +94,31 @@
       await refresh()
     })
 
+  function chosen(p: string) {
+    path = p
+    if (!root) root = p.split(/[\\/]/).filter(Boolean).pop() ?? ''
+  }
+
   async function pick() {
+    if (o.phone) return go(async () => (dirs = await api.listDirs(path || null)))
     const p = await api.pickFolder()
-    if (p) {
-      path = p
-      if (!root) root = p.split(/[\\/]/).filter(Boolean).pop() ?? ''
-    }
+    if (p) chosen(p)
+  }
+
+  const into = (p: string | null) => go(async () => (dirs = await api.listDirs(p)))
+
+  function camera(p: string) {
+    chosen(p)
+    root = 'Camera'
+    mode = 'upload'
+    fromNow = true
+    wifiOnly = true
+    dirs = null
   }
 
   const addFolder = () =>
     go(async () => {
-      await api.folderAdd(root, path, mode)
+      await api.folderAdd(root, path, mode, { fromNow, wifiOnly, chargingOnly })
       await refresh()
       done()
     })
@@ -173,20 +192,45 @@
     {:else}
       <h2>Add a folder</h2>
       <p class="soft">
-        Pick a folder on this computer. If another device already has a folder with this name, the two are kept in
-        step.
+        Pick a folder on this {o.phone ? 'phone' : 'computer'}. If another device already has a folder with this name,
+        the two are kept in step.
       </p>
       <div class="row">
-        <button onclick={pick}>Choose folder…</button>
+        <button disabled={busy} onclick={pick}>Choose folder…</button>
         <span class="path">{path || 'none chosen'}</span>
       </div>
+      {#if dirs}
+        <div class="chooser card">
+          {#if dirs.camera}
+            <button class="main" onclick={() => camera(dirs!.camera!)}>Use the camera folder</button>
+          {/if}
+          <p class="path">{dirs.path}</p>
+          <ul>
+            {#if dirs.parent}<li><button class="link" onclick={() => into(dirs!.parent)}>↑ Up</button></li>{/if}
+            {#each dirs.dirs as d (d)}
+              <li><button class="link" onclick={() => into(`${dirs!.path}/${d}`)}>{d}</button></li>
+            {/each}
+            {#if dirs.dirs.length === 0}<li class="soft">No folders in here.</li>{/if}
+          </ul>
+          <div class="row">
+            <button class="main" onclick={() => (chosen(dirs!.path), (dirs = null))}>Use this folder</button>
+            <button onclick={() => (dirs = null)}>Cancel</button>
+          </div>
+        </div>
+      {/if}
       <label class="field">Name in Kosha <input bind:value={root} placeholder="Documents" /></label>
       <span class="soft">Which way changes go</span>
       <div class="seg">
-        {#each ['both', 'send', 'receive'] as const as m (m)}
+        {#each ['both', 'send', 'receive', 'upload'] as const as m (m)}
           <button class:on={mode === m} onclick={() => (mode = m)}>{modeText[m]}</button>
         {/each}
       </div>
+      {#if mode === 'upload'}
+        <p class="soft">For a camera: new photos go up; deleting one here leaves it in Kosha.</p>
+      {/if}
+      <label class="check"><input type="checkbox" bind:checked={fromNow} /> Only files from now on</label>
+      <label class="check"><input type="checkbox" bind:checked={wifiOnly} /> Only on Wi-Fi</label>
+      <label class="check"><input type="checkbox" bind:checked={chargingOnly} /> Only while charging</label>
       <div class="row" style="margin-top:14px">
         <button class="main" disabled={busy || !path || !root} onclick={addFolder}>Add folder</button>
         {#if cancel}<button onclick={cancel}>Cancel</button>{/if}
@@ -197,6 +241,22 @@
 </div>
 
 <style>
+  .chooser ul {
+    list-style: none;
+    padding: 0;
+    margin: 8px 0;
+    max-height: 50vh;
+    overflow-y: auto;
+  }
+  .chooser .link {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: none;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    padding: 12px 4px;
+  }
   .setup {
     max-width: 520px;
     margin: 40px auto;

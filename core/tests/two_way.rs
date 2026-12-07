@@ -14,7 +14,7 @@ use common::*;
 use kosha_core::engine::{
     DROP_GRACE, Event, Kosha, RETENTION, SyncOptions, SyncReport, TRASH, VerifyOptions,
 };
-use kosha_core::hub::{FolderRow, Mode, Rule};
+use kosha_core::hub::{Conditions, FolderRow, Mode, Rule};
 use kosha_core::run::{RunEvent, RunOptions};
 
 fn quiet() -> impl FnMut(&Event) -> bool {
@@ -344,9 +344,9 @@ fn two_devices_sync_both_ways() {
     // A phone's background job: one pass each, then return.
     write(&da, "live/once.txt", b"one pass");
     let stop = AtomicBool::new(false);
-    assert!(a.sync_once(&stop, &mut |_| {}));
+    assert!(a.sync_once(Conditions::default(), &stop, &mut |_| {}));
     let mut synced = 0;
-    assert!(b.sync_once(&stop, &mut |e| {
+    assert!(b.sync_once(Conditions::default(), &stop, &mut |e| {
         if let RunEvent::Synced { .. } = e {
             synced += 1
         }
@@ -359,11 +359,33 @@ fn two_devices_sync_both_ways() {
     // Paused by hand, a pass does nothing.
     b.pause_until(kosha_core::now_secs() + 60).unwrap();
     let mut events = Vec::new();
-    assert!(b.sync_once(&stop, &mut |e| {
+    assert!(b.sync_once(Conditions::default(), &stop, &mut |e| {
         events.push(matches!(e, RunEvent::Paused(Some(_))))
     }));
     assert_eq!(events, [true]);
     b.pause_until(0).unwrap();
+    // "Only on Wi-Fi": on mobile data the folder waits, and syncs once on Wi-Fi.
+    let mut f = b.my_folders().unwrap().remove(0);
+    f.wifi_only = true;
+    b.set_folder(f.clone()).unwrap();
+    write(&da, "live/later.txt", b"on wi-fi");
+    sync(&a);
+    let data = Conditions {
+        metered: true,
+        on_battery: false,
+    };
+    let mut why = None;
+    assert!(b.sync_once(data, &stop, &mut |e| {
+        if let RunEvent::Waiting { why: w, .. } = e {
+            why = Some(w)
+        }
+    }));
+    assert_eq!(why, Some("waiting for Wi-Fi"));
+    assert!(!db.join("live/later.txt").exists());
+    assert!(b.sync_once(Conditions::default(), &stop, &mut |_| {}));
+    assert!(db.join("live/later.txt").exists());
+    f.wifi_only = false;
+    b.set_folder(f).unwrap();
 
     // Browsing reads the index; a file or a whole sub-folder can be saved anywhere.
     let top = b.list(&root, "").unwrap();

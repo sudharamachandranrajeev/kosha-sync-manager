@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.os.BatteryManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -30,7 +32,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
 
     override fun doWork(): Result {
         val app = applicationContext
-        val out = JSONObject(KoshaNative.syncOnce(app, app.dataDir.absolutePath))
+        val net = app.getSystemService(ConnectivityManager::class.java)
+        val battery = app.getSystemService(BatteryManager::class.java)
+        val out = JSONObject(
+            KoshaNative.syncOnce(app, app.dataDir.absolutePath, net.isActiveNetworkMetered, battery.isCharging),
+        )
         val list = out.optJSONArray("needs")
         val needs = (0 until (list?.length() ?: 0)).map { list!!.getString(it) }
         Log.i("Kosha", "background pass: reached=${out.optBoolean("reached")} needs=${needs.size} error=${out.optString("error")}")

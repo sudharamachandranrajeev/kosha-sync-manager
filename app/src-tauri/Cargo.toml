@@ -4,6 +4,7 @@ description = "Kosha's app (desktop and Android): folders kept in step through y
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "kosha_app"

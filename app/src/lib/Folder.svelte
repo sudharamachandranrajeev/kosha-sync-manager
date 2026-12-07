@@ -59,6 +59,7 @@
 <h1 style="margin-top:12px">{f.root}</h1>
 <p class="soft path">{f.path} · {f.files} files, {size(f.bytes)} · synced {ago(f.lastSynced)}</p>
 {#if !f.exists}<p class="error">This folder is not on this computer right now.</p>{/if}
+{#if f.waiting}<p class="soft">Waiting: {f.waiting.replace(/^waiting /, '')}.</p>{/if}
 
 {#each needs as n (n.text)}
   <div class="need" role="alert"><span>{n.text}</span></div>
@@ -87,7 +88,7 @@
 <h2>Which way changes go</h2>
 <div class="row">
   <div class="seg">
-    {#each ['both', 'send', 'receive'] as const as m (m)}
+    {#each ['both', 'send', 'receive', 'upload'] as const as m (m)}
       <button class:on={f.mode === m} disabled={busy} onclick={() => save({ mode: m })}>{modeText[m]}</button>
     {/each}
   </div>
@@ -95,6 +96,27 @@
     {f.paused ? 'Resume this folder' : 'Pause this folder'}
   </button>
 </div>
+{#if f.mode === 'upload'}
+  <p class="soft">
+    New and changed files go up. Deleting one here leaves it in Kosha, and nothing comes down to this folder.
+  </p>
+{/if}
+
+<h2>When it syncs</h2>
+<label class="check"
+  ><input type="checkbox" checked={!!f.wifiOnly} disabled={busy} onchange={() => save({ wifiOnly: !f.wifiOnly })} /> Only
+  on Wi-Fi</label
+>
+<label class="check"
+  ><input type="checkbox" checked={!!f.chargingOnly} disabled={busy} onchange={() => save({ chargingOnly: !f.chargingOnly })} />
+  Only while charging</label
+>
+{#if f.since}
+  <p class="soft">
+    Files from before {new Date(f.since * 1000).toLocaleDateString()} stay out.
+    <button disabled={busy} onclick={() => save({ since: undefined })}>Send the older ones too</button>
+  </p>
+{/if}
 
 <h2>Rules for sub-folders</h2>
 <p class="soft">A rule covers a sub-folder and everything in it. The deepest rule wins.</p>

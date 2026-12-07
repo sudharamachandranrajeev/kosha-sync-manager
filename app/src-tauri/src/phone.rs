@@ -82,8 +82,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jstring};
 use kosha_core::engine::Kosha;
+use kosha_core::hub::Conditions;
 use kosha_core::run::RunEvent;
 
 /// Set when Android ends the job; the pass stops at the next file.
@@ -100,10 +101,10 @@ struct Pass {
 }
 
 /// One sync pass over every folder, then what needs the person.
-fn pass(k: &Kosha) -> Pass {
+fn pass(k: &Kosha, now: Conditions) -> Pass {
     STOP.store(false, Ordering::Relaxed);
     let mut needs = Vec::new();
-    let reached = k.sync_once(&STOP, &mut |e| match e {
+    let reached = k.sync_once(now, &STOP, &mut |e| match e {
         RunEvent::Failed { root, error } if !error.is_offline() => needs.push(if root.is_empty() {
             format!("Kosha could not sync: {error}")
         } else {
@@ -136,7 +137,10 @@ pub extern "system" fn Java_dev_kosha_app_KoshaNative_syncOnce<'l>(
     _class: JClass<'l>,
     context: JObject<'l>,
     home: JString<'l>,
+    metered: jboolean,
+    charging: jboolean,
 ) -> jstring {
+    let now = Conditions { metered: metered != 0, on_battery: charging == 0 };
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Pass, String> {
         let home: String = env.get_string(&home).map_err(|e| e.to_string())?.into();
         // Without the window, the keyring needs the job's own Android context.
@@ -144,7 +148,7 @@ pub extern "system" fn Java_dev_kosha_app_KoshaNative_syncOnce<'l>(
         let store = android_native_keyring_store::Store::new_with_context(ctx, Default::default())
             .map_err(|e| e.to_string())?;
         kosha_core::hub::use_android_keyring(store);
-        Ok(pass(&crate::engine(Path::new(&home))))
+        Ok(pass(&crate::engine(Path::new(&home)), now))
     }));
     let out = match run {
         Ok(Ok(p)) => p,

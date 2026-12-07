@@ -1,7 +1,7 @@
 // The window's calls into Kosha. Each one is a command in src-tauri/src/lib.rs.
 import { invoke } from '@tauri-apps/api/core'
 
-export type Mode = 'both' | 'send' | 'receive' | 'off'
+export type Mode = 'both' | 'send' | 'receive' | 'upload' | 'off'
 export type Look = 'ok' | 'syncing' | 'paused' | 'needs'
 
 export interface Rule {
@@ -16,6 +16,10 @@ export interface Folder {
   mode: Mode
   rules?: Rule[]
   paused: boolean
+  /** Files older than this (seconds) that Kosha never saw stay out. */
+  since?: number
+  wifiOnly?: boolean
+  chargingOnly?: boolean
 }
 
 export interface FolderView extends Folder {
@@ -24,6 +28,22 @@ export interface FolderView extends Folder {
   lastSynced: number | null
   conflicts: number
   exists: boolean
+  /** Why this folder waits by its own rule ("waiting for Wi-Fi"). */
+  waiting: string | null
+}
+
+export interface Dirs {
+  path: string
+  /** null at the top: the chooser goes no higher. */
+  parent: string | null
+  dirs: string[]
+  camera: string | null
+}
+
+export interface FolderOptions {
+  fromNow?: boolean
+  wifiOnly?: boolean
+  chargingOnly?: boolean
 }
 
 export interface BrowseFolder {
@@ -141,7 +161,9 @@ export const api = {
   qrPassword: (url: string, flow: string, password: string) =>
     invoke<QrView>('qr_password', { url, flow, password }),
   pickFolder: () => invoke<string | null>('pick_folder'),
-  folderAdd: (root: string, path: string, mode: Mode) => invoke<void>('folder_add', { root, path, mode }),
+  folderAdd: (root: string, path: string, mode: Mode, options: FolderOptions = {}) =>
+    invoke<void>('folder_add', { root, path, mode, options }),
+  listDirs: (path: string | null = null) => invoke<Dirs>('list_dirs', { path }),
   folderSave: (folder: Folder) => invoke<void>('folder_save', { folder }),
   folderRemove: (root: string) => invoke<void>('folder_remove', { root }),
   subfolders: (root: string, rel: string) => invoke<Sub[]>('subfolders', { root, rel }),
@@ -205,5 +227,6 @@ export const modeText: Record<Mode, string> = {
   both: 'Both ways',
   send: 'Send only',
   receive: 'Receive only',
+  upload: 'Upload only',
   off: 'Not synced',
 }

@@ -16,6 +16,7 @@ use notify::{RecursiveMode, Watcher};
 use crate::engine::{
     CleanReport, Kosha, SyncOptions, SyncReport, TRASH, VerifyOptions, VerifyReport,
 };
+use crate::hub::Conditions;
 use crate::local::Local;
 use crate::{Error, Result, now_secs};
 
@@ -40,6 +41,11 @@ pub enum RunEvent<'a> {
     Checked(&'a VerifyReport),
     /// Syncing waits, and why; `None` when it starts again.
     Paused(Option<&'a str>),
+    /// This folder is skipped for now by its own rule, such as "only on Wi-Fi".
+    Waiting {
+        root: &'a str,
+        why: &'static str,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +222,8 @@ impl Kosha {
             if full {
                 last_full = Some(Instant::now());
             }
+            let now = Conditions::now();
+            let mut waiting: Vec<String> = Vec::new();
             for f in &folders {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -223,11 +231,17 @@ impl Kosha {
                 if !full && !dirty.contains(&f.root) {
                     continue;
                 }
+                if let Some(why) = f.waits(now) {
+                    on(RunEvent::Waiting { root: &f.root, why });
+                    waiting.push(f.root.clone()); // still to do once it may
+                    continue;
+                }
                 if !self.sync_folder(f, stop, on) {
                     break;
                 }
             }
             dirty.clear();
+            dirty.extend(waiting);
             // What the sync itself just wrote is not news.
             while rx.try_recv().is_ok() {}
 
@@ -270,7 +284,12 @@ impl Kosha {
     /// Waiting for Wi-Fi or a charger is the job scheduler's business, not this pass's; only a
     /// pause set by hand is honoured here. Returns false if the server could not be reached, so
     /// the job can be retried sooner.
-    pub fn sync_once(&self, stop: &AtomicBool, on: &mut dyn FnMut(RunEvent)) -> bool {
+    pub fn sync_once(
+        &self,
+        now: Conditions,
+        stop: &AtomicBool,
+        on: &mut dyn FnMut(RunEvent),
+    ) -> bool {
         if self.paused_until().is_some() {
             on(RunEvent::Paused(Some("paused")));
             return true;
@@ -281,6 +300,10 @@ impl Kosha {
         match self.my_folders() {
             Ok(folders) => {
                 for f in folders.iter().filter(|f| !f.paused) {
+                    if let Some(why) = f.waits(now) {
+                        on(RunEvent::Waiting { root: &f.root, why });
+                        continue;
+                    }
                     if stop.load(Ordering::Relaxed) || !self.sync_folder(f, stop, on) {
                         return true;
                     }

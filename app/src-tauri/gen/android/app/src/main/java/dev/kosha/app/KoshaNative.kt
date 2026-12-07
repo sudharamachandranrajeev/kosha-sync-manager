@@ -8,8 +8,12 @@ object KoshaNative {
         System.loadLibrary("kosha_app")
     }
 
-    /** One sync pass over every folder. Returns JSON: {"reached": bool, "needs": [text, …]}. */
-    external fun syncOnce(context: Context, home: String): String
+    /**
+     * One sync pass over every folder. `metered` and `charging` are the network and power now,
+     * for folders that sync only on Wi-Fi or a charger.
+     * Returns JSON: {"reached": bool, "needs": [text, …]}.
+     */
+    external fun syncOnce(context: Context, home: String, metered: Boolean, charging: Boolean): String
 
     /** Ask a running pass to stop soon (Android is ending the job). */
     external fun stop()

@@ -3,6 +3,7 @@ name = "kosha-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "The kosha command: push, pull and check folders"
 
 [[bin]]
