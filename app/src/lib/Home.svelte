@@ -93,7 +93,7 @@
     <div class="card folder">
       <button class="title" onclick={() => open('folder', f.root)}>
         <strong>{f.root}</strong>
-        <span class="path soft">{f.path}</span>
+        <span class="path soft">{f.place ?? f.path}</span>
       </button>
       <p class="soft">
         {modeText[f.mode]}{#if f.rules?.length}, {f.rules.length} rule{f.rules.length === 1 ? '' : 's'}{/if} · {f.files}

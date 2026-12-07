@@ -30,6 +30,8 @@ export interface FolderView extends Folder {
   exists: boolean
   /** Why this folder waits by its own rule ("waiting for Wi-Fi"). */
   waiting: string | null
+  /** Where it is, in words, instead of a path that means nothing to a person. */
+  place: string | null
 }
 
 export interface Dirs {

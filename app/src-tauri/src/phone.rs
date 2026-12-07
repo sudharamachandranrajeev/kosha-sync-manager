@@ -99,7 +99,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jstring};
 use kosha_core::engine::Kosha;
-use kosha_core::hub::Conditions;
+use kosha_core::hub::{Conditions, FolderRow, Mode};
 use kosha_core::run::RunEvent;
 
 /// Set when Android ends the job; the pass stops at the next file.
@@ -115,10 +115,35 @@ struct Pass {
     error: Option<String>,
 }
 
+/// Where "Share to Kosha" puts what is shared (ShareActivity.kt), and its name in Kosha.
+const SHARED_DIR: &str = "shared";
+const SHARED_NAME: &str = "Shared to Kosha";
+
+/// Once something has been shared, sync that folder: Upload mode, so clearing it on the phone
+/// later leaves everything in Kosha.
+fn share_folder(k: &Kosha) -> kosha_core::Result<()> {
+    let dir = k.home().join(SHARED_DIR);
+    let used = std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some());
+    let path = dir.to_string_lossy().into_owned();
+    let mine = k.my_folders()?;
+    if !used || mine.iter().any(|f| f.path == path) {
+        return Ok(());
+    }
+    // Keep clear of a folder of the same name this phone already syncs.
+    let root = (1..)
+        .map(|n| if n == 1 { SHARED_NAME.to_string() } else { format!("{SHARED_NAME} {n}") })
+        .find(|r| !mine.iter().any(|f| &f.root == r))
+        .unwrap_or_default();
+    k.set_folder(FolderRow { root, path, mode: Mode::Upload, ..Default::default() })
+}
+
 /// One sync pass over every folder, then what needs the person.
 fn pass(k: &Kosha, now: Conditions) -> Pass {
     STOP.store(false, Ordering::Relaxed);
     let mut needs = Vec::new();
+    if let Err(e) = share_folder(k) {
+        needs.push(format!("Kosha could not set up the folder for shared files: {e}"));
+    }
     let reached = k.sync_once(now, &STOP, &mut |e| match e {
         RunEvent::Failed { root, error } if !error.is_offline() => needs.push(if root.is_empty() {
             format!("Kosha could not sync: {error}")

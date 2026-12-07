@@ -57,7 +57,7 @@
 
 <button onclick={back}>← Folders</button>
 <h1 style="margin-top:12px">{f.root}</h1>
-<p class="soft path">{f.path} · {f.files} files, {size(f.bytes)} · synced {ago(f.lastSynced)}</p>
+<p class="soft path">{f.place ?? f.path} · {f.files} files, {size(f.bytes)} · synced {ago(f.lastSynced)}</p>
 {#if !f.exists}<p class="error">This folder is not on this computer right now.</p>{/if}
 {#if f.waiting}<p class="soft">This folder is {f.waiting}.</p>{/if}
 

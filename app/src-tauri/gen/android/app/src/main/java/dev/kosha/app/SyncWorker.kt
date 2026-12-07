@@ -15,7 +15,9 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.Worker
@@ -58,6 +60,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
 
         /** (Re)schedule the job with the user's rules. Running jobs are not interrupted. */
         fun schedule(context: Context, unmetered: Boolean, charging: Boolean) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putBoolean("unmetered", unmetered)
+                .apply()
             val rules = Constraints.Builder()
                 .setRequiredNetworkType(if (unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
                 .setRequiresCharging(charging)
@@ -67,6 +72,21 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
                 .build()
             WorkManager.getInstance(context)
                 .enqueueUniquePeriodicWork(NAME, ExistingPeriodicWorkPolicy.UPDATE, job)
+        }
+
+        /**
+         * One pass as soon as the network allows (after a share), besides the 15-minute job.
+         * Shares wait for Wi-Fi when the user asked for that; they never wait for a charger.
+         */
+        fun syncSoon(context: Context) {
+            val unmetered = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean("unmetered", true)
+            val rules = Constraints.Builder()
+                .setRequiredNetworkType(if (unmetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .build()
+            val job = OneTimeWorkRequest.Builder(SyncWorker::class.java).setConstraints(rules).build()
+            WorkManager.getInstance(context)
+                .enqueueUniqueWork("kosha-soon", ExistingWorkPolicy.APPEND_OR_REPLACE, job)
         }
 
         /**

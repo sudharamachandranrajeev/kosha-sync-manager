@@ -124,6 +124,8 @@ struct FolderView {
     conflicts: usize,
     exists: bool,
     waiting: Option<&'static str>,
+    /// Where it is, in words, when its path means nothing to a person (Kosha's own folders).
+    place: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -200,7 +202,8 @@ fn overview(s: &Shared) -> Overview {
         }
         let (files, bytes) = sizes.get(&f.root).copied().unwrap_or_default();
         let waiting = live.waiting.get(&f.root).copied();
-        folders.push(FolderView { row: f, files, bytes, last_synced, conflicts, exists, waiting });
+        let place = dir.starts_with(k.home()).then_some("Files you shared to Kosha from other apps");
+        folders.push(FolderView { row: f, files, bytes, last_synced, conflicts, exists, waiting, place });
     }
     if let Some(e) = live.failures.get("") {
         if serious(e, last_contact) {
