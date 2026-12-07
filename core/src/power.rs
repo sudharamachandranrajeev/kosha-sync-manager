@@ -2,14 +2,28 @@
 //! The background loop can wait while either is true. A question the system cannot answer
 //! counts as "no", so syncing never stops because of a missing tool.
 
+use std::sync::OnceLock;
+
+/// Answers `(on battery, metered)`.
+type Source = Box<dyn Fn() -> (bool, bool) + Send + Sync>;
+
+/// Where the answers come from on a system the engine cannot ask by itself (Android, where only
+/// the app's Java side can). Set once, at start.
+static SOURCE: OnceLock<Source> = OnceLock::new();
+
+/// Let the app answer for the system. Only the first call counts.
+pub fn set_source(f: impl Fn() -> (bool, bool) + Send + Sync + 'static) {
+    let _ = SOURCE.set(Box::new(f));
+}
+
 /// On battery power, with no charger connected.
 pub fn on_battery() -> bool {
-    imp::on_battery()
+    SOURCE.get().map_or_else(imp::on_battery, |f| f().0)
 }
 
 /// The connection to the internet is metered, or the system guesses so.
 pub fn metered() -> bool {
-    imp::metered()
+    SOURCE.get().map_or_else(imp::metered, |f| f().1)
 }
 
 #[cfg(target_os = "linux")]

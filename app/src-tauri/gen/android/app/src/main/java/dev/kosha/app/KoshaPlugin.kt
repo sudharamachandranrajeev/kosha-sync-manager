@@ -3,7 +3,9 @@ package dev.kosha.app
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
@@ -86,6 +88,17 @@ class KoshaPlugin(private val activity: Activity) : Plugin(activity) {
         val a = invoke.parseArgs(ScheduleArgs::class.java)
         SyncWorker.schedule(activity.applicationContext, a.unmetered, a.charging)
         invoke.resolve()
+    }
+
+    /** The network and power now, for folders that sync only on Wi-Fi or a charger. */
+    @Command
+    fun conditions(invoke: Invoke) {
+        val net = activity.getSystemService(ConnectivityManager::class.java)
+        val battery = activity.getSystemService(BatteryManager::class.java)
+        val r = JSObject()
+        r.put("metered", net.isActiveNetworkMetered)
+        r.put("charging", battery.isCharging)
+        invoke.resolve(r)
     }
 
     /** Whether Android's battery saving leaves the background job alone, and when it last ran. */

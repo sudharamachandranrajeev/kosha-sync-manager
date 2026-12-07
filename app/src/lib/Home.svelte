@@ -100,7 +100,7 @@
         files, {size(f.bytes)}
       </p>
       <p class="soft">
-        {#if f.paused}Paused{:else}Synced {ago(f.lastSynced)}{/if}
+        {#if f.paused}Paused{:else if f.waiting}Synced {ago(f.lastSynced)}, now {f.waiting}{:else}Synced {ago(f.lastSynced)}{/if}
         {#if f.conflicts}<span class="conf"> · {f.conflicts} conflict{f.conflicts === 1 ? '' : 's'}</span>{/if}
       </p>
       <div class="row">

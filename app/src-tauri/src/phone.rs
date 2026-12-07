@@ -72,6 +72,21 @@ pub fn background<R: Runtime>(app: &AppHandle<R>) -> Result<Background, String> 
     handle(app).run_mobile_plugin("background", ()).map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize)]
+struct Now {
+    metered: bool,
+    charging: bool,
+}
+
+/// Let the engine ask Android about the network and power while the app is open (the
+/// background job is told them directly). A failed question counts as Wi-Fi and a charger.
+pub fn answer_power<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    kosha_core::power::set_source(move || {
+        handle(&app).run_mobile_plugin::<Now>("conditions", ()).map_or((false, false), |n| (!n.charging, n.metered))
+    });
+}
+
 pub fn ask_background<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     handle(app).run_mobile_plugin::<()>("askBackground", ()).map_err(|e| e.to_string())
 }

@@ -234,6 +234,9 @@ fn overview(s: &Shared) -> Overview {
         (Look::Paused, "Offline: Kosha cannot reach your server right now and keeps trying.".into())
     } else if let Some(root) = &live.syncing {
         (Look::Syncing, format!("Syncing {root}…"))
+    } else if let Some(f) = folders.iter().find(|f| f.waiting.is_some()) {
+        let why = f.waiting.unwrap_or_default();
+        (Look::Paused, format!("{} is {why}.", f.row.root))
     } else if account.is_some() && storage.is_some() && folders.is_empty() && cfg!(mobile) {
         (Look::Ok, "No folder syncs on this phone yet. Browse shows everything in your account.".into())
     } else if account.is_none() || storage.is_none() || folders.is_empty() {
@@ -1236,6 +1239,7 @@ pub fn run() {
             }
             #[cfg(target_os = "android")]
             {
+                phone::answer_power(app.handle());
                 // Not on the main thread: these wait for answers from Android's side.
                 let app = app.handle().clone();
                 std::thread::spawn(move || background_job(&app, true));
