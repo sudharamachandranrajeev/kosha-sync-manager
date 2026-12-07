@@ -601,3 +601,96 @@ fn two_devices_random_soak() {
     );
     drop(server);
 }
+
+/// A phone's camera folder in Upload mode, beside a laptop syncing both ways: a burst of photos
+/// all arrive once; photos from before "from now on" stay out; deleting on either side sends
+/// nothing; the laptop's own files never land on the phone.
+#[test]
+#[ignore]
+fn camera_folder_uploads_only() {
+    let (td_url, td_key, script) = needs();
+    let server = start_server(&script);
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (cam, lap) = (tmp.path().join("camera"), tmp.path().join("laptop"));
+    let phone = device(&tmp.path().join("home-phone"));
+    let laptop = device(&tmp.path().join("home-laptop"));
+    phone
+        .hub
+        .sign_up(&server.url, EMAIL, PASSWORD, &server.setup)
+        .unwrap();
+    laptop.hub.sign_in(&server.url, EMAIL, PASSWORD).unwrap();
+    phone.connect(&td_url, &td_key).unwrap();
+    let root = format!("c{}", std::process::id());
+    std::fs::create_dir_all(&cam).unwrap();
+    std::fs::create_dir_all(&lap).unwrap();
+
+    // A photo taken last year, before the folder was added.
+    write(&cam, "DCIM/old.jpg", b"last year");
+    let year_ago = std::time::SystemTime::now() - Duration::from_secs(365 * 86400);
+    std::fs::File::options()
+        .write(true)
+        .open(cam.join("DCIM/old.jpg"))
+        .unwrap()
+        .set_modified(year_ago)
+        .unwrap();
+    let since = kosha_core::now_secs() - 60;
+    phone
+        .set_folder(FolderRow {
+            root: root.clone(),
+            path: cam.to_string_lossy().into_owned(),
+            mode: Mode::Upload,
+            since: Some(since),
+            ..Default::default()
+        })
+        .unwrap();
+    laptop
+        .set_folder(FolderRow {
+            root: root.clone(),
+            path: lap.to_string_lossy().into_owned(),
+            mode: Mode::Both,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // A burst of 200 photos all arrive, and a second pass sends none of them again.
+    for i in 0..200 {
+        write(&cam, &format!("DCIM/IMG_{i:04}.jpg"), &noise(2000, i));
+    }
+    let r = sync(&phone);
+    assert_eq!(r.sent_new, 200, "{r:?}");
+    let r = sync(&phone);
+    assert_eq!((r.sent_new, r.sent_changed), (0, 0), "{r:?}");
+    sync(&laptop);
+    assert_eq!(files(&lap).len(), 200, "the burst, and not the old photo");
+    assert!(!lap.join("DCIM/old.jpg").exists());
+
+    // Deleting a photo on the phone leaves it in Kosha.
+    std::fs::remove_file(cam.join("DCIM/IMG_0000.jpg")).unwrap();
+    let r = sync(&phone);
+    assert_eq!(r.sent_deleted, 0, "{r:?}");
+    sync(&laptop);
+    assert!(lap.join("DCIM/IMG_0000.jpg").exists());
+
+    // A photo deleted on the laptop stays on the phone and is not sent again.
+    std::fs::remove_file(lap.join("DCIM/IMG_0001.jpg")).unwrap();
+    sync(&laptop);
+    let r = sync(&phone);
+    assert_eq!((r.sent_new, r.sent_changed, r.trashed), (0, 0, 0), "{r:?}");
+    assert!(cam.join("DCIM/IMG_0001.jpg").exists());
+    sync(&laptop);
+    assert!(!lap.join("DCIM/IMG_0001.jpg").exists());
+
+    // The laptop's own files never land on the phone.
+    write(&lap, "notes.txt", b"laptop only");
+    sync(&laptop);
+    let r = sync(&phone);
+    assert_eq!(r.received, 0, "{r:?}");
+    assert!(!cam.join("notes.txt").exists());
+
+    // An older photo the phone has never sent stays out; a new one goes.
+    write(&cam, "DCIM/new.jpg", b"just taken");
+    let r = sync(&phone);
+    assert_eq!(r.sent_new, 1, "{r:?}");
+    sync(&laptop);
+    assert!(lap.join("DCIM/new.jpg").exists() && !lap.join("DCIM/old.jpg").exists());
+}
