@@ -14,7 +14,11 @@ use kosha_core::engine::Kosha;
 use kosha_core::hub::Hub;
 
 fn kosha(home: &Path) -> Command {
-    let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/kosha");
+    // KOSHA_BIN for a target folder elsewhere (CI); else the one beside the repo.
+    let bin = std::env::var_os("KOSHA_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/kosha"),
+        PathBuf::from,
+    );
     assert!(bin.exists(), "build first: cargo build --release");
     let mut c = Command::new(bin);
     c.env("KOSHA_HOME", home);
