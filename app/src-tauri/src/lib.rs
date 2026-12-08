@@ -1350,14 +1350,14 @@ mod tests {
         let f = FolderRow {
             device: String::new(),
             root: "docs".into(),
-            path: "/home/me/Docs".into(),
+            path: "/home/user/Docs".into(),
             mode: Mode::Both,
             rules: Vec::new(),
             paused: false,
             ..Default::default()
         };
-        assert_eq!(inside(&f, "").unwrap(), PathBuf::from("/home/me/Docs"));
-        assert_eq!(inside(&f, "/a/b/").unwrap(), PathBuf::from("/home/me/Docs/a/b"));
+        assert_eq!(inside(&f, "").unwrap(), PathBuf::from("/home/user/Docs"));
+        assert_eq!(inside(&f, "/a/b/").unwrap(), PathBuf::from("/home/user/Docs/a/b"));
         for bad in ["..", "a/../../x", "a\\..\\x", "C:x", "C:\\Windows"] {
             assert!(inside(&f, bad).is_err(), "{bad}");
         }

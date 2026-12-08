@@ -1,0 +1,28 @@
+# Arch Linux package for Kosha, built in CI from the release binaries
+# (see .github/workflows/release.yml). To build it yourself: put built `kosha-app` and `kosha`
+# binaries next to this file and run `KOSHA_VERSION=x.y.z makepkg`.
+pkgname=kosha
+# pacman versions cannot hold "-": 0.1.0-alpha.2 becomes 0.1.0alpha.2, which still sorts
+# before 0.1.0.
+pkgver=${KOSHA_VERSION:-0.0.0}
+pkgver=${pkgver//-/}
+pkgrel=1
+pkgdesc='Folders kept in step through your own server, with Telegram holding the encrypted bytes'
+arch=(x86_64)
+url='https://github.com/sudharamachandranrajeev/kosha-sync-manager'
+license=(MIT)
+depends=(webkit2gtk-4.1 gtk3 libayatana-appindicator librsvg hicolor-icon-theme dbus)
+options=(!strip !debug)
+
+package() {
+  install -Dm755 "$startdir/kosha-app" "$pkgdir/usr/bin/kosha-app"
+  install -Dm755 "$startdir/kosha" "$pkgdir/usr/bin/kosha"
+  install -Dm644 "$startdir/kosha.desktop" "$pkgdir/usr/share/applications/kosha.desktop"
+  install -Dm644 "$startdir/icons/32x32.png" "$pkgdir/usr/share/icons/hicolor/32x32/apps/kosha.png"
+  install -Dm644 "$startdir/icons/128x128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/kosha.png"
+  install -Dm644 "$startdir/icons/128x128@2x.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/kosha.png"
+  install -Dm644 "$startdir/LICENSE" "$pkgdir/usr/share/licenses/kosha/LICENSE"
+  # Tells Kosha it was installed with pacman, so it never replaces itself.
+  install -dm755 "$pkgdir/usr/lib/kosha"
+  echo pacman >"$pkgdir/usr/lib/kosha/install-type"
+}

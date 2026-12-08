@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kosha
+GenericName=Sync manager
+Comment=Keep folders in step across your devices, stored in Telegram
+Exec=kosha-app %U
+StartupWMClass=kosha-app
+Icon=kosha
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=sync;telegram;backup;

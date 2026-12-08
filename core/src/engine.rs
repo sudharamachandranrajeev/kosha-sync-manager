@@ -992,11 +992,14 @@ impl Kosha {
                     kind: ChangeKind::Received,
                     path: row.path.clone(),
                 });
+                // The time the disk kept, not the one asked for: Windows keeps 100 ns steps,
+                // so a file from Linux would otherwise look touched and be read again.
+                let mtime_ns = std::fs::metadata(&target).map_or(row.mtime_ns, |m| mtime_ns(&m));
                 done.push((
                     row.path.clone(),
                     Baseline {
                         size: row.size,
-                        mtime_ns: row.mtime_ns,
+                        mtime_ns,
                         hash: row.hash.clone(),
                     },
                 ));
@@ -2177,7 +2180,8 @@ mod tests {
 
     #[test]
     fn times_round_trip() {
-        for ns in [0i64, 1, 1_700_000_000_123_456_789, -5_000_000_000] {
+        // In 100 ns steps, the finest Windows keeps.
+        for ns in [0i64, 100, 1_700_000_000_123_456_700, -5_000_000_000] {
             let t = to_time(ns);
             let back = match t.duration_since(UNIX_EPOCH) {
                 Ok(d) => d.as_nanos() as i64,
