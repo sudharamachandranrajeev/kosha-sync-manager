@@ -59,13 +59,18 @@ fn laptop(path: &str) -> Kosha {
     )
 }
 
-fn sync(k: &Kosha) -> kosha_core::Result<()> {
+/// One sync of the test laptop's folder; `allow_mass_delete` carries out a large deletion
+/// that would otherwise be held, as the app does when the person says so.
+fn sync(k: &Kosha, allow_mass_delete: bool) -> kosha_core::Result<()> {
     let f = k.my_folders()?.remove(0);
-    let r = k.sync(&f, SyncOptions::default(), &mut |_| true)?;
+    let r = k.sync(&f, SyncOptions { allow_mass_delete }, &mut |_| true)?;
     println!(
-        "test laptop: sent {} new, {} changed; received {}; {} the same.",
-        r.sent_new, r.sent_changed, r.received, r.same
+        "test laptop: sent {} new, {} changed, {} deleted; received {}, trashed {}; {} the same.",
+        r.sent_new, r.sent_changed, r.sent_deleted, r.received, r.trashed, r.same
     );
+    if let Some(why) = &r.held_reason {
+        println!("test laptop: held {} deletions: {why}", r.held_deletes);
+    }
     Ok(())
 }
 
@@ -84,12 +89,13 @@ fn main() -> kosha_core::Result<()> {
             })?;
             k.rename_device("test laptop")?;
             println!("Signed up {EMAIL}.");
-            sync(&k)
+            sync(&k, false)
         }
-        [cmd, path] if cmd == "sync" => sync(&laptop(path)),
+        [cmd, path] if cmd == "sync" => sync(&laptop(path), false),
+        [cmd, flag, path] if cmd == "sync" && flag == "--delete" => sync(&laptop(path), true),
         _ => {
             eprintln!(
-                "usage: test_account setup <server> <setup-code> <teldrive-url> <teldrive-key> <folder-name> <folder-path>\n       test_account sync <folder-path>"
+                "usage: test_account setup <server> <setup-code> <teldrive-url> <teldrive-key> <folder-name> <folder-path>\n       test_account sync [--delete] <folder-path>"
             );
             std::process::exit(2);
         }

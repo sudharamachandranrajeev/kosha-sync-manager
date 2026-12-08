@@ -6,6 +6,7 @@
 #
 #   scripts/test-phone.sh up       start everything; prints what to type into the app
 #   scripts/test-phone.sh laptop   one sync by the "test laptop" (its folder: .test-env/phone/files)
+#   scripts/test-phone.sh laptop --delete   the same, carrying out a large deletion it would hold
 #   scripts/test-phone.sh down     stop the Brahma server and delete its files
 #
 # Needs Node 24+ and brahma's server (../../brahma/server, or set BRAHMA_SERVER_TS).
@@ -56,7 +57,7 @@ up() {
 
 laptop() {
   [ -d "$DIR/files" ] || { echo "Not up: run $0 up first." >&2; exit 1; }
-  (cd "$ROOT" && cargo run -q -p kosha-core --example test_account -- sync "$DIR/files")
+  (cd "$ROOT" && cargo run -q -p kosha-core --example test_account -- sync ${1:+"$1"} "$DIR/files")
 }
 
 down() {
@@ -67,7 +68,7 @@ down() {
 
 case "${1:-}" in
   up) up ;;
-  laptop) laptop ;;
+  laptop) laptop "${2:-}" ;;
   down) down ;;
-  *) echo "usage: $0 up|laptop|down" >&2; exit 2 ;;
+  *) echo "usage: $0 up|laptop [--delete]|down" >&2; exit 2 ;;
 esac
