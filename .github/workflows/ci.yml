@@ -57,7 +57,6 @@ jobs:
       - name: End-to-end tests, with an unlocked keyring for the kosha command
         run: |
           cargo build --release -p kosha-cli
-          export KOSHA_BIN="$PWD/target/release/kosha"
           dbus-run-session -- sh -c '
             printf ci | gnome-keyring-daemon --unlock --components=secrets >/dev/null
             cargo test -p kosha-core --test two_way --test round_trip --test repair --test kill_resume -- --ignored'
