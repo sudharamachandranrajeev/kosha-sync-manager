@@ -491,10 +491,12 @@ impl Hub {
     pub fn sync(&self) -> Result<usize> {
         let mut account = self.acct();
         with_store(&self.dir, |store| {
-            let Some(mut engine) = account.engine(store).map_err(err)? else {
-                return Err(Error::Hub("not signed in to Brahma".into()));
-            };
-            Ok(engine.run().map_err(err)?.pulled)
+            // `run` stays signed in for the next sync: the server allows only a few sign-ins a
+            // minute per account, and Kosha syncs once per folder and per poll.
+            match account.run(store).map_err(err)? {
+                Some(r) => Ok(r.pulled),
+                None => Err(Error::Hub("not signed in to Brahma".into())),
+            }
         })
     }
 

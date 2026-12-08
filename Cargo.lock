@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "brahma-sync"
 version = "0.1.0"
-source = "git+https://github.com/sudharamachandranrajeev/brahma-life-suite?branch=feat%2Frust-sync-client#59b65628add48a88f08a3ba71e57c04734845fce"
+source = "git+https://github.com/sudharamachandranrajeev/brahma-life-suite?branch=feat%2Frust-sync-client#50be1fbff5aa76431a359670c809b42b8974b2c5"
 dependencies = [
  "argon2",
  "base64 0.22.1",

@@ -4,8 +4,9 @@
 # sample files. The phone or emulator reaches them over USB through `adb reverse`, so nothing
 # goes over the network and no real account is touched.
 #
-#   scripts/test-phone.sh up     start everything; prints what to type into the app
-#   scripts/test-phone.sh down   stop the Brahma server and delete its files
+#   scripts/test-phone.sh up       start everything; prints what to type into the app
+#   scripts/test-phone.sh laptop   one sync by the "test laptop" (its folder: .test-env/phone/files)
+#   scripts/test-phone.sh down     stop the Brahma server and delete its files
 #
 # Needs Node 24+ and brahma's server (../../brahma/server, or set BRAHMA_SERVER_TS).
 set -euo pipefail
@@ -37,7 +38,7 @@ up() {
     head -c 2000000 /dev/urandom >"$files/photos/2026/hills.jpg"
     printf 'top-level file\n' >"$files/readme.txt"
     local setup; setup=$(grep '^SETUP_CODE=' "$DIR/brahma/server.env" | cut -d= -f2-)
-    (cd "$ROOT" && cargo run -q -p kosha-core --example test_account -- \
+    (cd "$ROOT" && cargo run -q -p kosha-core --example test_account -- setup \
       "http://127.0.0.1:$PORT" "$setup" "$KOSHA_TEST_TELDRIVE_URL" "$KOSHA_TEST_TELDRIVE_KEY" \
       Shared "$files")
   fi
@@ -53,6 +54,11 @@ up() {
   echo "password: correct horse battery staple"
 }
 
+laptop() {
+  [ -d "$DIR/files" ] || { echo "Not up: run $0 up first." >&2; exit 1; }
+  (cd "$ROOT" && cargo run -q -p kosha-core --example test_account -- sync "$DIR/files")
+}
+
 down() {
   if [ -f "$DIR/server.pid" ]; then kill "$(cat "$DIR/server.pid")" 2>/dev/null || true; fi
   rm -rf "$DIR"
@@ -61,6 +67,7 @@ down() {
 
 case "${1:-}" in
   up) up ;;
+  laptop) laptop ;;
   down) down ;;
-  *) echo "usage: $0 up|down" >&2; exit 2 ;;
+  *) echo "usage: $0 up|laptop|down" >&2; exit 2 ;;
 esac
