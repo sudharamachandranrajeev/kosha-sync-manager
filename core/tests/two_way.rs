@@ -684,12 +684,20 @@ fn camera_folder_uploads_only() {
     assert_eq!((r.sent_new, r.sent_changed), (0, 0), "{r:?}");
     // The laptop hears how far the big transfer has got: each file once, out of 200.
     let mut moving = Vec::new();
-    assert!(laptop.sync_once(Conditions::default(), &AtomicBool::new(false), &mut |e| {
-        if let RunEvent::Moving { sending, no, of, .. } = e {
-            moving.push((sending, no, of));
-        }
-    }));
-    assert_eq!(moving, (1..=200).map(|no| (false, no, 200)).collect::<Vec<_>>());
+    assert!(
+        laptop.sync_once(Conditions::default(), &AtomicBool::new(false), &mut |e| {
+            if let RunEvent::Moving {
+                sending, no, of, ..
+            } = e
+            {
+                moving.push((sending, no, of));
+            }
+        })
+    );
+    assert_eq!(
+        moving,
+        (1..=200).map(|no| (false, no, 200)).collect::<Vec<_>>()
+    );
     assert_eq!(files(&lap).len(), 200, "the burst, and not the old photo");
     assert!(!lap.join("DCIM/old.jpg").exists());
 

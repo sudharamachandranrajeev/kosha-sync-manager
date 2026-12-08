@@ -229,7 +229,9 @@ pub extern "system" fn Java_dev_kosha_app_KoshaNative_syncOnce<'l>(
     let out = match run {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => Pass { reached: false, needs: Vec::new(), error: Some(e), moving_error: None },
-        Err(_) => Pass { reached: false, needs: Vec::new(), error: Some("the sync pass crashed".into()), moving_error: None },
+        Err(_) => {
+            Pass { reached: false, needs: Vec::new(), error: Some("the sync pass crashed".into()), moving_error: None }
+        }
     };
     let text = serde_json::to_string(&out).unwrap_or_default();
     env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())

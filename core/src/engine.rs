@@ -38,16 +38,39 @@ const PACK_CACHE: usize = 2;
 /// What happened, for progress display. Return `false` from the callback to stop.
 #[derive(Debug)]
 pub enum Event<'a> {
-    File { path: &'a str },
-    Part { pack: &'a str, no: u64, of: u64 },
-    PackSent { pack: &'a str, bytes: u64 },
-    Pulled { path: &'a str },
-    Conflict { path: &'a str, copy: &'a str },
-    PackChecked { pack: &'a str, ok: bool },
+    File {
+        path: &'a str,
+    },
+    Part {
+        pack: &'a str,
+        no: u64,
+        of: u64,
+    },
+    PackSent {
+        pack: &'a str,
+        bytes: u64,
+    },
+    Pulled {
+        path: &'a str,
+    },
+    Conflict {
+        path: &'a str,
+        copy: &'a str,
+    },
+    PackChecked {
+        pack: &'a str,
+        ok: bool,
+    },
     /// Working on the `no`th of `of` files to send in this sync.
-    Sending { no: u64, of: u64 },
+    Sending {
+        no: u64,
+        of: u64,
+    },
     /// Working on the `no`th of `of` files to receive in this sync.
-    Receiving { no: u64, of: u64 },
+    Receiving {
+        no: u64,
+        of: u64,
+    },
 }
 
 pub type Progress<'a> = &'a mut dyn FnMut(&Event) -> bool;
@@ -764,7 +787,10 @@ impl Kosha {
         };
         let of = send.len() as u64;
         for (i, rel) in send.iter().enumerate() {
-            if !progress(&Event::Sending { no: i as u64 + 1, of }) {
+            if !progress(&Event::Sending {
+                no: i as u64 + 1,
+                of,
+            }) {
                 return Err(Error::Stopped);
             }
             let d = disk[rel];
@@ -868,7 +894,10 @@ impl Kosha {
         let mut done: Vec<(String, Baseline)> = Vec::new();
         let of = receive.len() as u64;
         for (i, (row, get)) in receive.into_iter().enumerate() {
-            if !progress(&Event::Receiving { no: i as u64 + 1, of }) {
+            if !progress(&Event::Receiving {
+                no: i as u64 + 1,
+                of,
+            }) {
                 local.set_baselines(root, &done)?;
                 return Err(Error::Stopped);
             }
