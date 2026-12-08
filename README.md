@@ -66,8 +66,65 @@ You need three things:
    best.
 3. **Kosha** on each device.
 
-Ready-made downloads come later. For now, build Kosha from source (see
-[For developers](#-for-developers)).
+### Install Kosha
+
+Download from the [releases page](https://github.com/sudharamachandranrajeev/kosha-sync-manager/releases).
+Versions with `alpha` or `beta` in the name are test versions.
+
+**Windows**
+
+1. Download `Kosha_<version>_x64-setup.exe` and run it. It installs for you only, without
+   asking for an administrator.
+2. Windows may say the program is from an **unknown publisher**: Kosha is not code-signed yet.
+   Choose **More info**, then **Run anyway**.
+
+No installer wanted? Download `Kosha_<version>_x64_portable.zip`, unzip it anywhere and run
+`kosha-app.exe`.
+
+**Linux**
+
+- **AppImage** (any distribution): download `Kosha_<version>_amd64.AppImage`, make it runnable
+  with `chmod +x Kosha_*.AppImage`, and start it. If it will not start, your system may lack
+  FUSE 2: run it with `--appimage-extract-and-run`.
+- **Arch Linux**: download `kosha-<version>-1-x86_64.pkg.tar.zst` and install it with
+  `sudo pacman -U kosha-*.pkg.tar.zst`.
+- **Tarball**: download `Kosha_<version>_x86_64.tar.gz`, unpack it, and follow its
+  `README.txt`.
+
+If the window stays blank, start Kosha with `WEBKIT_DISABLE_DMABUF_RENDERER=1 kosha-app`.
+
+**Android** (11 or newer)
+
+1. Download `Kosha_<version>_universal.apk` on the phone and open it.
+2. Allow your browser or file app to install apps when Android asks.
+
+To get updates without checking by hand, use [Obtainium](https://github.com/ImranR98/Obtainium):
+add the app with this repository's address,
+`https://github.com/sudharamachandranrajeev/kosha-sync-manager`. Turn on **Include
+prereleases** only if you want test versions.
+
+Every APK is signed with the same key. Its SHA-256 certificate fingerprint is:
+
+```
+DB:25:33:8B:EA:65:3D:04:B1:13:78:F1:83:E7:B5:4D:39:02:5C:94:F6:E7:F7:1B:8C:23:7C:73:68:FF:3E:73
+```
+
+Android refuses an update signed with any other key, so an APK from somewhere else cannot
+replace yours.
+
+**Check a download** (optional): compare its SHA-256 with the line in `SHA256SUMS.txt` on the
+same release page.
+
+- Linux: `sha256sum Kosha_*`
+- Windows: `certutil -hashfile <file> SHA256`
+
+**New versions.** Kosha asks GitHub once a day whether a new version is out, and sends nothing
+about you. When one is, the home screen shows **Update**, **Later** and **Skip this version**.
+The Windows installer and the AppImage update themselves after you say yes, never in the middle
+of a sync. The other downloads open the release page instead. You can turn the check off in
+Settings.
+
+You can also build Kosha from source (see [For developers](#-for-developers)).
 
 ### With the desktop app
 

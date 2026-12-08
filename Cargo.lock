@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-app"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "android-native-keyring-store",
  "jni 0.21.1",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "kosha-core",
  "rpassword",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "android-native-keyring-store",
  "blake3",

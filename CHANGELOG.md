@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
+
+## [0.1.0-alpha.2] - 2026-12-08
+
+The first release with ready-made downloads. It is a test version.
+
+### Added
+
+- Downloads for Windows (installer and portable zip), Linux (AppImage, Arch package and
+  tarball) and Android (one APK for every phone), each with a SHA-256 in `SHA256SUMS.txt`.
+- New versions: Kosha asks GitHub once a day and shows **Update**, **Later** and **Skip this
+  version**. The Windows installer and the AppImage update themselves after you say yes, never
+  in the middle of a sync. You can turn this off in Settings.
+- Android app: folders on the phone, a one-tap camera folder that sends new photos only, Share
+  to Kosha from any app (photos keep their location), browsing and downloading files on demand,
+  and syncing in the background with the app closed, including after a restart.
+- Per-folder rules: only on Wi-Fi, only while charging.
+- "Sending 3 of 40" while a big transfer runs: in the window on the desktop, as a notification
+  on the phone.
+- "Kosha needs you" notifications on the phone for held deletions, files changed on two
+  devices, and failures.
+
+### Fixed
+
+- Kosha signed in to Brahma again on every sync and could hit the server's limit of 10
+  sign-ins a minute ("Too many attempts").
+- On Windows, files received from Linux were read again on the next sync.
+
+## [0.1.0-alpha.1] - 2026-12-02
+
+The first test version, built from source: the sync engine and the `kosha` command, two-way
+sync with per-path rules, trash and versions, and the desktop app for Linux and Windows.
