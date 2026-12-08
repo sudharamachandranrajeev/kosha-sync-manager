@@ -20,6 +20,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  DEBIAN_FRONTEND: noninteractive
   REPO_URL: https://github.com/${{ github.repository }}
   # Public: the Android signing certificate, to check the APK against (also in the README).
   APK_CERT_SHA256: db25338bea653d04b11378f183e7b54d39025c94f6e7f71b8c237c7368ff3e73

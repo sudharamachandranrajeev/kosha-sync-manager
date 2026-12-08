@@ -15,6 +15,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  DEBIAN_FRONTEND: noninteractive
 
 jobs:
   linux:
@@ -22,6 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: System libraries
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           # gnome-keyring: the kosha command keeps its secrets in the system keyring.
