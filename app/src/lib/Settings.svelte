@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { api, why, ago, type Overview, type Settings } from './api'
+  import { api, why, ago, type Overview, type Settings, type UpdateSettings } from './api'
 
   let { o }: { o: Overview } = $props()
 
@@ -42,6 +42,19 @@
         : `Read back ${r.packsChecked} packs: all fine.`
     })
 
+  let up = $state<UpdateSettings | null>(null)
+
+  async function saveUpdates() {
+    if (!up) return
+    error = note = ''
+    try {
+      await api.saveUpdateSettings(up.check, up.tests)
+      note = 'Saved.'
+    } catch (e) {
+      error = why(e)
+    }
+  }
+
   let name = $state('')
   let bg = $state<{ phone: boolean; exempt: boolean; lastPass: number | null } | null>(null)
 
@@ -62,6 +75,7 @@
 
   onMount(() => {
     api.settings().then((v) => ((s = v), (name = v.deviceName)))
+    api.updateSettings().then((v) => (up = v))
     lookAtBackground()
     // Coming back from Android's battery question: look again.
     const again = () => document.visibilityState === 'visible' && lookAtBackground()
@@ -140,6 +154,21 @@
     <p class="soft">Closing the window leaves Kosha running in the tray. Quit stops it.</p>
     <button onclick={() => api.quit()}>Quit Kosha</button>
   {/if}
+{/if}
+
+{#if up}
+  <h2>New versions</h2>
+  <p class="soft">This is Kosha {up.current}.</p>
+  <label class="check"
+    ><input type="checkbox" bind:checked={up.check} onchange={saveUpdates} /> Tell me when a new version is out</label
+  >
+  <label class="check"
+    ><input type="checkbox" bind:checked={up.tests} disabled={!up.check} onchange={saveUpdates} /> Include test versions</label
+  >
+  <p class="soft">
+    Kosha asks GitHub once a day and sends nothing about you. It never installs without asking.
+    {#if !up.canInstall}This copy does not replace itself: you download new versions from the release page.{/if}
+  </p>
 {/if}
 
 <h2>Account</h2>

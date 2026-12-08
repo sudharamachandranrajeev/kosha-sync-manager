@@ -16,6 +16,7 @@ pub mod local;
 pub mod manage;
 pub mod pack;
 pub mod power;
+pub mod releases;
 pub mod run;
 pub mod teldrive;
 

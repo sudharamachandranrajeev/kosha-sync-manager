@@ -10,6 +10,7 @@
 mod phone;
 #[cfg(desktop)]
 mod tray;
+mod update;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -64,6 +65,8 @@ struct Live {
     conflicts: BTreeMap<String, usize>,
     /// What has already been notified, so nothing is said twice.
     notified: BTreeSet<String>,
+    /// A newer version on offer, from the last check.
+    update: Option<update::UpdateView>,
 }
 
 struct Failure {
@@ -146,6 +149,8 @@ struct Overview {
     last_contact: Option<u64>,
     /// Running on a phone: no tray or start-at-login, and syncing folders is optional.
     phone: bool,
+    /// A newer version on offer.
+    update: Option<update::UpdateView>,
 }
 
 fn plural(n: u64, one: &str, many: &str) -> String {
@@ -265,6 +270,7 @@ fn overview(s: &Shared) -> Overview {
         paused_until: k.paused_until(),
         last_contact,
         phone: cfg!(mobile),
+        update: live.update.clone(),
     }
 }
 
@@ -1249,12 +1255,22 @@ fn home(app: &App) -> PathBuf {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // For scripts and release checks: answers without opening a window.
+    if std::env::args().any(|a| a == "--version") {
+        println!("Kosha {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_main(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])));
-    let builder = builder.plugin(tauri_plugin_dialog::init()).plugin(tauri_plugin_notification::init());
+    let builder = builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(phone::init());
     builder
@@ -1280,6 +1296,7 @@ pub fn run() {
                 std::thread::spawn(move || background_job(&app, true));
             }
             sync_soon(app.handle());
+            update::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1321,6 +1338,11 @@ pub fn run() {
             pause,
             check_now,
             quit_app,
+            update::update_settings,
+            update::save_update_settings,
+            update::dismiss_update,
+            update::open_release,
+            update::install_update,
         ])
         .run(tauri::generate_context!())
         .expect("Kosha's window could not start");

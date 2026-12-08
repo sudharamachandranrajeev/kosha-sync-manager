@@ -35,6 +35,22 @@
     }
   }
 
+  let showNotes = $state(false)
+
+  async function update() {
+    const u = o.update
+    if (!u) return
+    error = ''
+    busy = 'update'
+    try {
+      await (u.canInstall ? api.installUpdate() : api.openRelease())
+    } catch (e) {
+      error = why(e)
+    } finally {
+      busy = ''
+    }
+  }
+
   async function pause(f: Overview['folders'][number]) {
     try {
       await api.folderSave({ ...f, paused: !f.paused })
@@ -77,6 +93,33 @@
       </span>
     </div>
   {/each}
+  {#if o.update}
+    <div class="card update">
+      <div class="row" style="justify-content:space-between">
+        <span>
+          Kosha {o.update.version} is out{#if o.update.test} (a test version){/if}.
+          {#if o.update.notes}<button class="link" onclick={() => (showNotes = !showNotes)}
+              >{showNotes ? 'Hide' : "What's new"}</button
+            >{/if}
+        </span>
+        <span class="row">
+          <button disabled={busy === 'update'} onclick={update}
+            >{busy === 'update' ? 'Updating…' : o.update.canInstall ? 'Update' : 'Get it'}</button
+          >
+          <button onclick={() => api.dismissUpdate(false)}>Later</button>
+          <button onclick={() => api.dismissUpdate(true)}>Skip this version</button>
+        </span>
+      </div>
+      {#if showNotes && o.update.notes}<pre class="notes">{o.update.notes}</pre>{/if}
+      {#if o.update.canInstall}
+        <p class="soft">Kosha restarts to finish. It waits if a sync is running.</p>
+      {:else if o.phone}
+        <p class="soft">Opens the release page: download the APK there, or let Obtainium update Kosha for you.</p>
+      {:else}
+        <p class="soft">This copy does not replace itself: Get it opens the release page.</p>
+      {/if}
+    </div>
+  {/if}
   {#if error}<p class="error">{error}</p>{/if}
 </div>
 

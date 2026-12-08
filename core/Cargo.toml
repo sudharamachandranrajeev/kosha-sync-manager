@@ -17,6 +17,7 @@ chacha20poly1305 = "0.10"
 fastcdc = "3"
 getrandom = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "query", "rustls-no-provider"] }
+semver = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 notify = { version = "9", default-features = false }
 walkdir = "2.5"

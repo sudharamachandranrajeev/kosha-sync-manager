@@ -91,6 +91,27 @@ export interface Overview {
   pausedUntil: number | null
   lastContact: number | null
   phone: boolean
+  update: UpdateView | null
+}
+
+/** A newer version on offer. */
+export interface UpdateView {
+  version: string
+  notes: string | null
+  page: string
+  manifest: string
+  test: boolean
+  date: string | null
+  /** This copy installs it itself; otherwise Update opens the release page. */
+  canInstall: boolean
+}
+
+export interface UpdateSettings {
+  check: boolean
+  tests: boolean
+  current: string
+  kind: 'installer' | 'appImage' | 'pacman' | 'portable' | 'android' | 'other'
+  canInstall: boolean
 }
 
 export interface QrView {
@@ -183,6 +204,12 @@ export const api = {
   activity: (root: string | null) => invoke<Activity[]>('activity', { root }),
   settings: () => invoke<Settings>('settings'),
   saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
+  updateSettings: () => invoke<UpdateSettings>('update_settings'),
+  saveUpdateSettings: (checkUpdates: boolean, tests: boolean) =>
+    invoke<void>('save_update_settings', { checkUpdates, tests }),
+  dismissUpdate: (skip: boolean) => invoke<void>('dismiss_update', { skip }),
+  openRelease: () => invoke<void>('open_release'),
+  installUpdate: () => invoke<void>('install_update'),
   renameDevice: (name: string) => invoke<void>('rename_device', { name }),
   pause: (minutes: number) => invoke<void>('pause', { minutes }),
   checkNow: () => invoke<{ packsChecked: number; packsBad: string[] }>('check_now'),

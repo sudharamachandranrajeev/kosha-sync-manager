@@ -67,7 +67,12 @@ if gitleaks version >/dev/null 2>&1; then
     gitleaks git --no-banner --redact . >&2 || flag "gitleaks found secrets in the history"
   else
     gitleaks git --no-banner --redact --staged . >&2 || flag "gitleaks found secrets in staged changes"
-    corpus | gitleaks stdin --no-banner --redact >&2 || flag "gitleaks found secrets in the files"
+    # The files as staged, as a folder, so per-file exceptions in .gitleaks.toml apply.
+    tree="$(mktemp -d)"
+    git checkout-index -a --prefix="$tree/"
+    cp .gitleaks.toml "$tree/" 2>/dev/null || true
+    (cd "$tree" && gitleaks dir --no-banner --redact .) >&2 || flag "gitleaks found secrets in the files"
+    rm -rf "$tree"
   fi
 elif [[ ${KOSHA_ALLOW_NO_GITLEAKS:-} == 1 ]]; then
   printf 'check-public: gitleaks not installed; secret scan skipped\n' >&2

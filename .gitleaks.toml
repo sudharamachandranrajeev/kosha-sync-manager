@@ -1,0 +1,11 @@
+# gitleaks: the default rules, plus one exception.
+[extend]
+useDefault = true
+
+# The Tauri updater public key in tauri.conf.json is public by design. gitleaks decodes its
+# base64 and reads the 16-hex-digit key ID inside as a generic API key.
+[[allowlists]]
+description = "Tauri updater public key ID"
+condition = "AND"
+paths = ['''^app/src-tauri/tauri\.conf\.json$''']
+regexes = ['''^[0-9A-F]{16}$''']
