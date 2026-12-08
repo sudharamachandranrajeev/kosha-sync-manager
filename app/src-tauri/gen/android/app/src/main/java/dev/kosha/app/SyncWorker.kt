@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.os.BatteryManager
 import android.util.Log
@@ -14,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.work.Constraints
+import androidx.work.ForegroundInfo
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -37,11 +39,13 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
         val net = app.getSystemService(ConnectivityManager::class.java)
         val battery = app.getSystemService(BatteryManager::class.java)
         val out = JSONObject(
-            KoshaNative.syncOnce(app, app.dataDir.absolutePath, net.isActiveNetworkMetered, battery.isCharging),
+            KoshaNative.syncOnce(app, app.dataDir.absolutePath, net.isActiveNetworkMetered, battery.isCharging, this),
         )
+        // A foreground job's notification goes when the job ends; a plain one is taken down here.
+        if (foreground != true) NotificationManagerCompat.from(app).cancel(MOVING_ID)
         val list = out.optJSONArray("needs")
         val needs = (0 until (list?.length() ?: 0)).map { list!!.getString(it) }
-        Log.i("Kosha", "background pass: reached=${out.optBoolean("reached")} needs=${needs.size} error=${out.optString("error")}")
+        Log.i("Kosha", "background pass: reached=${out.optBoolean("reached")} needs=${needs.size} error=${out.optString("error")} moving_error=${out.optString("moving_error")}")
         notifyNeeds(app, needs)
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putLong("last_pass", System.currentTimeMillis() / 1000)
@@ -53,10 +57,53 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
         KoshaNative.stop()
     }
 
+    /** null until a big transfer starts; then whether the job became a foreground job. */
+    private var foreground: Boolean? = null
+
+    /**
+     * Called from Rust during a big transfer (10 files or more), at most once a second:
+     * "Shared: sending 3 of 40" with a progress bar, while it lasts. The job asks to run in the
+     * foreground so Android lets it finish; where Android refuses (a job started in the
+     * background on Android 12+), the notification still shows and the next pass carries on.
+     */
+    @Suppress("unused")
+    fun moving(root: String, text: String, no: Long, of: Long) {
+        val app = applicationContext
+        if (foreground == null) Log.i("Kosha", "big transfer: $root $text")
+        if (ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) return
+        app.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(MOVING_CHANNEL, "Big transfers", NotificationManager.IMPORTANCE_LOW)
+        )
+        val note = NotificationCompat.Builder(app, MOVING_CHANNEL)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("Kosha is syncing")
+            .setContentText("$root: $text")
+            .setProgress(of.toInt(), no.toInt(), false)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .build()
+        if (foreground == null) {
+            foreground = try {
+                setForegroundAsync(ForegroundInfo(MOVING_ID, note, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)).get()
+                true
+            } catch (e: Exception) {
+                Log.i("Kosha", "big transfer stays a background job: $e")
+                false
+            }
+            if (foreground == true) return
+        }
+        NotificationManagerCompat.from(app).notify(MOVING_ID, note)
+    }
+
     companion object {
         const val NAME = "kosha-sync"
         private const val PREFS = "kosha"
         private const val CHANNEL = "needs"
+        private const val MOVING_CHANNEL = "moving"
+        private const val MOVING_ID = 2
 
         /** (Re)schedule the job with the user's rules. Running jobs are not interrupted. */
         fun schedule(context: Context, unmetered: Boolean, charging: Boolean) {

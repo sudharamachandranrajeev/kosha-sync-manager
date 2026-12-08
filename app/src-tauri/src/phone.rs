@@ -113,6 +113,9 @@ struct Pass {
     needs: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// Why the big-transfer notification could not be shown, for the job's log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moving_error: Option<String>,
 }
 
 /// Where "Share to Kosha" puts what is shared (ShareActivity.kt), and its name in Kosha.
@@ -137,10 +140,12 @@ fn share_folder(k: &Kosha) -> kosha_core::Result<()> {
     k.set_folder(FolderRow { root, path, mode: Mode::Upload, ..Default::default() })
 }
 
-/// One sync pass over every folder, then what needs the person.
-fn pass(k: &Kosha, now: Conditions) -> Pass {
+/// One sync pass over every folder, then what needs the person. `moving` hears how far a big
+/// transfer has got (folder, "sending 3 of 40", no, of), at most once a second.
+fn pass(k: &Kosha, now: Conditions, moving: &mut dyn FnMut(&str, &str, u64, u64)) -> Pass {
     STOP.store(false, Ordering::Relaxed);
     let mut needs = Vec::new();
+    let mut shown: Option<std::time::Instant> = None;
     if let Err(e) = share_folder(k) {
         needs.push(format!("Kosha could not set up the folder for shared files: {e}"));
     }
@@ -155,6 +160,14 @@ fn pass(k: &Kosha, now: Conditions) -> Pass {
             crate::plural(report.held_deletes, "deletion", "deletions"),
             report.held_reason.as_deref().unwrap_or("too many at once")
         )),
+        RunEvent::Moving { root, sending, no, of } => {
+            if let Some(text) = crate::moving_text(sending, no, of)
+                && (no == of || shown.is_none_or(|at| at.elapsed().as_secs() >= 1))
+            {
+                shown = Some(std::time::Instant::now());
+                moving(root, &text, no, of);
+            }
+        }
         _ => {}
     });
     for f in k.my_folders().unwrap_or_default() {
@@ -168,7 +181,7 @@ fn pass(k: &Kosha, now: Conditions) -> Pass {
     {
         needs.push(format!("{} damaged in storage.", crate::plural(d.len() as u64, "file is", "files are")));
     }
-    Pass { reached, needs, error: None }
+    Pass { reached, needs, error: None, moving_error: None }
 }
 
 #[unsafe(no_mangle)]
@@ -179,6 +192,7 @@ pub extern "system" fn Java_dev_kosha_app_KoshaNative_syncOnce<'l>(
     home: JString<'l>,
     metered: jboolean,
     charging: jboolean,
+    worker: JObject<'l>,
 ) -> jstring {
     let now = Conditions { metered: metered != 0, on_battery: charging == 0 };
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Pass, String> {
@@ -188,12 +202,34 @@ pub extern "system" fn Java_dev_kosha_app_KoshaNative_syncOnce<'l>(
         let store = android_native_keyring_store::Store::new_with_context(ctx, Default::default())
             .map_err(|e| e.to_string())?;
         kosha_core::hub::use_android_keyring(store);
-        Ok(pass(&crate::engine(Path::new(&home)), now))
+        let mut moving_error = None;
+        // Tells the job how far a big transfer has got, for its "sending 3 of 40" notification.
+        let mut moving = |root: &str, text: &str, no: u64, of: u64| {
+            let shown = (|| -> jni::errors::Result<()> {
+                let (root, text) = (env.new_string(root)?, env.new_string(text)?);
+                env.call_method(
+                    &worker,
+                    "moving",
+                    "(Ljava/lang/String;Ljava/lang/String;JJ)V",
+                    &[(&root).into(), (&text).into(), (no as i64).into(), (of as i64).into()],
+                )?;
+                Ok(())
+            })();
+            // A notification that failed must not end the sync; the first failure is logged.
+            if let Err(e) = shown {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+                moving_error.get_or_insert(e.to_string());
+            }
+        };
+        let mut p = pass(&crate::engine(Path::new(&home)), now, &mut moving);
+        p.moving_error = moving_error;
+        Ok(p)
     }));
     let out = match run {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => Pass { reached: false, needs: Vec::new(), error: Some(e) },
-        Err(_) => Pass { reached: false, needs: Vec::new(), error: Some("the sync pass crashed".into()) },
+        Ok(Err(e)) => Pass { reached: false, needs: Vec::new(), error: Some(e), moving_error: None },
+        Err(_) => Pass { reached: false, needs: Vec::new(), error: Some("the sync pass crashed".into()), moving_error: None },
     };
     let text = serde_json::to_string(&out).unwrap_or_default();
     env.new_string(text).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())

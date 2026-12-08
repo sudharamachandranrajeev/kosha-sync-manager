@@ -50,6 +50,8 @@ pub enum Look {
 #[derive(Default)]
 struct Live {
     syncing: Option<String>,
+    /// A big transfer in the folder syncing now ("sending 3 of 40"), and when it was last shown.
+    moving: Option<(String, std::time::Instant)>,
     paused: Option<String>,
     /// Folder name (or "" for the server) → what went wrong.
     failures: BTreeMap<String, Failure>,
@@ -236,7 +238,10 @@ fn overview(s: &Shared) -> Overview {
     } else if offline {
         (Look::Paused, "Offline: Kosha cannot reach your server right now and keeps trying.".into())
     } else if let Some(root) = &live.syncing {
-        (Look::Syncing, format!("Syncing {root}…"))
+        match &live.moving {
+            Some((m, _)) => (Look::Syncing, format!("Syncing {root}: {m}…")),
+            None => (Look::Syncing, format!("Syncing {root}…")),
+        }
     } else if let Some(f) = folders.iter().find(|f| f.waiting.is_some()) {
         let why = f.waiting.unwrap_or_default();
         (Look::Paused, format!("{} is {why}.", f.row.root))
@@ -347,17 +352,43 @@ fn restart(app: &AppHandle, now: bool) {
     publish(app);
 }
 
+/// A transfer this big shows how far it has got ("sending 3 of 40"); smaller ones just sync.
+const BIG_TRANSFER: u64 = 10;
+
+/// "sending 3 of 40" for a big transfer, `None` for a small one.
+pub(crate) fn moving_text(sending: bool, no: u64, of: u64) -> Option<String> {
+    (of >= BIG_TRANSFER).then(|| format!("{} {no} of {of}", if sending { "sending" } else { "receiving" }))
+}
+
 fn on_event(app: &AppHandle, e: RunEvent) {
     let s = app.state::<Shared>();
+    if let RunEvent::Moving { sending, no, of, .. } = e {
+        let Some(text) = moving_text(sending, no, of) else { return };
+        let mut live = s.live.lock().unwrap();
+        // Shown at most once a second, and always the last file, so a big folder does not
+        // redraw the window and tray for every file.
+        let due = no == of || live.moving.as_ref().is_none_or(|(_, at)| at.elapsed().as_secs() >= 1);
+        if !due {
+            return;
+        }
+        live.moving = Some((text, std::time::Instant::now()));
+        drop(live);
+        publish(app);
+        return;
+    }
     // Damage is read from the index (packs a check marked), so it outlasts a restart and clears
     // once every affected file has been sent again.
     let recount = matches!(e, RunEvent::Synced { .. } | RunEvent::Checked(_));
     {
         let mut live = s.live.lock().unwrap();
         match e {
-            RunEvent::Syncing { root } => live.syncing = Some(root.to_string()),
+            RunEvent::Syncing { root } => {
+                live.syncing = Some(root.to_string());
+                live.moving = None;
+            }
             RunEvent::Synced { root, report } => {
                 live.syncing = None;
+                live.moving = None;
                 live.waiting.remove(root);
                 live.failures.remove(root);
                 live.failures.remove("");
@@ -378,13 +409,14 @@ fn on_event(app: &AppHandle, e: RunEvent) {
             }
             RunEvent::Failed { root, error } => {
                 live.syncing = None;
+                live.moving = None;
                 live.fail(root, error.to_string(), error.is_offline());
             }
             RunEvent::Paused(why) => live.paused = why.map(str::to_string),
             RunEvent::Waiting { root, why } => {
                 live.waiting.insert(root.to_string(), why);
             }
-            RunEvent::Cleaned(_) | RunEvent::Checked(_) => {}
+            RunEvent::Cleaned(_) | RunEvent::Checked(_) | RunEvent::Moving { .. } => {}
         }
     }
     if recount && let Ok(d) = s.kosha.damaged_files() {

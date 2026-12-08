@@ -44,6 +44,10 @@ pub enum Event<'a> {
     Pulled { path: &'a str },
     Conflict { path: &'a str, copy: &'a str },
     PackChecked { pack: &'a str, ok: bool },
+    /// Working on the `no`th of `of` files to send in this sync.
+    Sending { no: u64, of: u64 },
+    /// Working on the `no`th of `of` files to receive in this sync.
+    Receiving { no: u64, of: u64 },
 }
 
 pub type Progress<'a> = &'a mut dyn FnMut(&Event) -> bool;
@@ -758,7 +762,11 @@ impl Kosha {
             ready: Vec::new(),
             report,
         };
-        for rel in &send {
+        let of = send.len() as u64;
+        for (i, rel) in send.iter().enumerate() {
+            if !progress(&Event::Sending { no: i as u64 + 1, of }) {
+                return Err(Error::Stopped);
+            }
             let d = disk[rel];
             // Windows has no exec bit: a script edited there keeps the one it had, so it stays
             // runnable on Linux.
@@ -858,7 +866,12 @@ impl Kosha {
             fetched: 0,
         };
         let mut done: Vec<(String, Baseline)> = Vec::new();
-        for (row, get) in receive {
+        let of = receive.len() as u64;
+        for (i, (row, get)) in receive.into_iter().enumerate() {
+            if !progress(&Event::Receiving { no: i as u64 + 1, of }) {
+                local.set_baselines(root, &done)?;
+                return Err(Error::Stopped);
+            }
             let Some(dest) = safe_join(&dir, &row.path) else {
                 report.skipped.push(format!("{} (unsafe path)", row.path));
                 continue;

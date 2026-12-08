@@ -11,9 +11,10 @@ object KoshaNative {
     /**
      * One sync pass over every folder. `metered` and `charging` are the network and power now,
      * for folders that sync only on Wi-Fi or a charger.
+     * During a big transfer it calls `worker.moving(…)` with how far it has got.
      * Returns JSON: {"reached": bool, "needs": [text, …]}.
      */
-    external fun syncOnce(context: Context, home: String, metered: Boolean, charging: Boolean): String
+    external fun syncOnce(context: Context, home: String, metered: Boolean, charging: Boolean, worker: SyncWorker): String
 
     /** Ask a running pass to stop soon (Android is ending the job). */
     external fun stop()

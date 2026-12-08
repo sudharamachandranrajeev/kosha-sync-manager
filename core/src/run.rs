@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use notify::{RecursiveMode, Watcher};
 
 use crate::engine::{
-    CleanReport, Kosha, SyncOptions, SyncReport, TRASH, VerifyOptions, VerifyReport,
+    CleanReport, Event, Kosha, SyncOptions, SyncReport, TRASH, VerifyOptions, VerifyReport,
 };
 use crate::hub::Conditions;
 use crate::local::Local;
@@ -45,6 +45,13 @@ pub enum RunEvent<'a> {
     Waiting {
         root: &'a str,
         why: &'static str,
+    },
+    /// A folder's sync is working on the `no`th of `of` files to send (`sending`) or receive.
+    Moving {
+        root: &'a str,
+        sending: bool,
+        no: u64,
+        of: u64,
     },
 }
 
@@ -350,7 +357,20 @@ impl Kosha {
         on: &mut dyn FnMut(RunEvent),
     ) -> bool {
         on(RunEvent::Syncing { root: &f.root });
-        match self.sync(f, SyncOptions::default(), &mut |_| {
+        match self.sync(f, SyncOptions::default(), &mut |e| {
+            let moving = match *e {
+                Event::Sending { no, of } => Some((true, no, of)),
+                Event::Receiving { no, of } => Some((false, no, of)),
+                _ => None,
+            };
+            if let Some((sending, no, of)) = moving {
+                on(RunEvent::Moving {
+                    root: &f.root,
+                    sending,
+                    no,
+                    of,
+                });
+            }
             !stop.load(Ordering::Relaxed)
         }) {
             Ok(r) => {
