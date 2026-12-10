@@ -160,7 +160,7 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           mkdir -p portable/Kosha
-          cp target/release/kosha-app.exe target/release/kosha.exe portable/Kosha/
+          cp ../target/release/kosha-app.exe ../target/release/kosha.exe portable/Kosha/
           printf 'This file marks the portable version of Kosha. It cannot update itself.\r\n' > portable/Kosha/portable
           cp packaging/windows/README-portable.txt portable/Kosha/README.txt
           cp LICENSE portable/Kosha/LICENSE.txt
@@ -175,7 +175,9 @@ jobs:
         run: |
           d="Kosha_${VERSION}_x86_64"
           mkdir -p "$d"
-          cp target/release/kosha-app target/release/kosha packaging/linux/kosha.desktop "$d/"
+          # .cargo/config.toml builds into ../target, beside the checkout.
+          cp ../target/release/kosha-app ../target/release/kosha packaging/linux/kosha.desktop "$d/"
+          mkdir -p linux-binary && cp ../target/release/kosha-app ../target/release/kosha linux-binary/
           cp app/src-tauri/icons/128x128.png "$d/kosha.png"
           cp packaging/linux/README-tarball.txt "$d/README.txt"
           cp LICENSE "$d/"
@@ -186,9 +188,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-binary
-          path: |
-            target/release/kosha-app
-            target/release/kosha
+          path: linux-binary/
           retention-days: 3
 
   arch:
