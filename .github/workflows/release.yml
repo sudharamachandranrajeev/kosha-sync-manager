@@ -248,7 +248,12 @@ jobs:
         working-directory: app
         run: |
           npm ci
-          npm run tauri android build -- --ci --apk
+          # Maven Central sometimes answers runners with 429 Too Many Requests: try 3 times.
+          for i in 1 2 3; do
+            npm run tauri android build -- --ci --apk && exit 0
+            echo "APK build failed (try $i), waiting before the next"; sleep $((i * 90))
+          done
+          exit 1
       - name: Sign with the release key, then upload
         env:
           GH_TOKEN: ${{ github.token }}
