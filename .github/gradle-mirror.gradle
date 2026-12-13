@@ -1,0 +1,14 @@
+// CI only (copied to ~/.gradle/init.d): Maven Central answers shared runners with
+// 429 Too Many Requests, so look in Google's mirror of it first.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+beforeSettings { settings ->
+    settings.pluginManagement.repositories {
+        maven { url mirror }
+        gradlePluginPortal()
+        google()
+    }
+}
+allprojects {
+    buildscript.repositories { maven { url mirror } }
+    repositories { maven { url mirror } }
+}

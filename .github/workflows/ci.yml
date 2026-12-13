@@ -91,6 +91,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Gradle downloads from a mirror of Maven Central
+        run: mkdir -p ~/.gradle/init.d && cp .github/gradle-mirror.gradle ~/.gradle/init.d/
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
