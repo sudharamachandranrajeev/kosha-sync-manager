@@ -2,6 +2,14 @@
 
 All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
 
+## [0.1.0-alpha.3] - 2026-12-13
+
+A test version to check that updates reach installed copies.
+
+### Changed
+
+- Release builds try the Android build again when the package server is busy.
+
 ## [0.1.0-alpha.2] - 2026-12-08
 
 The first release with ready-made downloads. It is a test version.
