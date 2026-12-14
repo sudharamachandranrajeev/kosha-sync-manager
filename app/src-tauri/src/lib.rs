@@ -1299,6 +1299,27 @@ fn home(app: &App) -> PathBuf {
     kosha_core::default_home()
 }
 
+/// Open the window declared in tauri.conf.json (with `create: false` there). It is made here so
+/// the window's browser cache lives with the rest of Kosha's state, not in a per-user app
+/// folder: a test copy with its own KOSHA_HOME then leaves nothing behind elsewhere.
+fn main_window(app: &App, home: &Path) -> tauri::Result<()> {
+    let conf = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .expect("main window is declared in tauri.conf.json")
+        .clone();
+    let b = tauri::WebviewWindowBuilder::from_config(app.handle(), &conf)?;
+    #[cfg(desktop)]
+    let b = b.data_directory(home.join("webview"));
+    #[cfg(mobile)]
+    let _ = home;
+    b.build()?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // For scripts and release checks: answers without opening a window.
@@ -1322,6 +1343,7 @@ pub fn run() {
     builder
         .setup(move |app| {
             let kosha = engine(&home(app));
+            main_window(app, kosha.home())?;
             app.manage(Shared {
                 live: Mutex::new(Live { notified: notified_before(&kosha), ..Live::default() }),
                 kosha,

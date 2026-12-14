@@ -2,6 +2,13 @@
 
 All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
 
+## [Unreleased]
+
+### Fixed
+
+- On Windows the window's browser cache is kept in Kosha's own data folder, not in a separate
+  `dev.kosha.app` folder under AppData.
+
 ## [0.1.0-alpha.4] - 2026-12-14
 
 Test version: folders keep to their own device unless you share them.
