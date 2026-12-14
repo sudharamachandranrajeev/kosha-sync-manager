@@ -134,8 +134,11 @@ You can also build Kosha from source (see [For developers](#-for-developers)).
    Telegram on your phone open **Settings → Devices → Link Desktop Device** and scan the code.
    Kosha makes its own teldrive key and saves it in your Brahma account, so your other devices
    skip this step. You can paste a teldrive API key instead.
-4. **Add a folder.** Choose a folder, give it a name, and choose which way changes go. Use the
-   same name on each device to keep those folders in step.
+4. **Add a folder.** Choose a folder and which way changes go. Kosha names it after this device,
+   for example "Work (Dell)", so it never mixes with another device's folder by accident. To keep
+   it in step with a folder on your other devices, pick that folder under **Or share with a
+   folder your other devices have**. Kosha then shows how many files and how much data the folder
+   holds. Choose **Sync** to start, or **Cancel** if that is more than you expected.
 
 After that Kosha lives in the tray. Closing the window does not stop it; **Quit Kosha** in the
 tray menu does. In the window you can:

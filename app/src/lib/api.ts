@@ -186,6 +186,8 @@ export const api = {
   pickFolder: () => invoke<string | null>('pick_folder'),
   folderAdd: (root: string, path: string, mode: Mode, options: FolderOptions = {}) =>
     invoke<void>('folder_add', { root, path, mode, options }),
+  newFolderInfo: () => invoke<{ device: string; shared: string[] }>('new_folder_info'),
+  folderSize: (path: string) => invoke<Preview>('folder_size', { path }),
   listDirs: (path: string | null = null) => invoke<Dirs>('list_dirs', { path }),
   folderSave: (folder: Folder) => invoke<void>('folder_save', { folder }),
   folderRemove: (root: string) => invoke<void>('folder_remove', { root }),

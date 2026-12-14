@@ -2,6 +2,19 @@
 
 All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
 
+## [Unreleased]
+
+### Changed
+
+- A new folder is named after the device by default, for example "Work (Dell)", so two devices'
+  folders with the same name no longer mix by accident. Sharing a folder with your other devices
+  is now a choice from a list of the folders they have.
+
+### Added
+
+- Before a folder's first sync, Kosha shows how many files and how much data it holds and asks
+  you to confirm.
+
 ## [0.1.0-alpha.3] - 2026-12-13
 
 A test version to check that updates reach installed copies.

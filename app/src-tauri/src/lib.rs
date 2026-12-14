@@ -776,18 +776,64 @@ struct Preview {
 async fn preview(s: St<'_>, root: String, rel: String) -> Res<Preview> {
     blocking(|| {
         let f = my_folder(&s.kosha, &root)?;
-        let mut p = Preview { files: 0, bytes: 0, more: false };
-        for e in walkdir::WalkDir::new(inside(&f, &rel)?).into_iter().filter_map(|e| e.ok()) {
-            if e.file_type().is_file() {
-                p.files += 1;
-                p.bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-                if p.files >= 200_000 {
-                    p.more = true;
-                    break;
-                }
+        Ok(count(&inside(&f, &rel)?))
+    })
+}
+
+/// Files and bytes under `dir`, stopping at 200,000 files.
+fn count(dir: &Path) -> Preview {
+    let mut p = Preview { files: 0, bytes: 0, more: false };
+    for e in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if e.file_type().is_file() {
+            p.files += 1;
+            p.bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            if p.files >= 200_000 {
+                p.more = true;
+                break;
             }
         }
-        Ok(p)
+    }
+    p
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewFolder {
+    /// This device's name, for the default folder name ("Work (Dell)").
+    device: String,
+    /// Names of folders other devices have and this one does not, to share on purpose.
+    shared: Vec<String>,
+}
+
+/// What the add-folder form needs before a folder is chosen.
+#[tauri::command]
+async fn new_folder_info(s: St<'_>) -> Res<NewFolder> {
+    blocking(|| {
+        let mine: HashSet<String> = s.kosha.my_folders().map_err(msg)?.into_iter().map(|f| f.root).collect();
+        let mut shared: Vec<String> = s
+            .kosha
+            .all_folders()
+            .map_err(msg)?
+            .into_values()
+            .map(|f| f.root)
+            .filter(|r| !mine.contains(r))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        shared.sort_by_key(|n| n.to_lowercase());
+        Ok(NewFolder { device: s.kosha.device_name(), shared })
+    })
+}
+
+/// How much a chosen folder holds, shown before its first sync.
+#[tauri::command]
+async fn folder_size(path: String) -> Res<Preview> {
+    blocking(|| {
+        let dir = PathBuf::from(&path);
+        if !dir.is_dir() {
+            return Err(format!("cannot open {path}"));
+        }
+        Ok(count(&dir))
     })
 }
 
@@ -1319,6 +1365,8 @@ pub fn run() {
             background,
             ask_background,
             folder_add,
+            new_folder_info,
+            folder_size,
             folder_save,
             folder_remove,
             subfolders,

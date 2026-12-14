@@ -2,7 +2,7 @@
   // First run, step by step: sign in to Brahma, connect storage, add the first folder.
   // Storage is already connected when another device did it, so that step is skipped.
   import { onDestroy } from 'svelte'
-  import { api, why, modeText, type Dirs, type Mode, type Overview, type QrView } from './api'
+  import { api, why, size, modeText, type Dirs, type Mode, type Overview, type Preview, type QrView } from './api'
 
   let { o, refresh, done, cancel }: { o: Overview; refresh: () => Promise<void>; done: () => void; cancel: (() => void) | null } =
     $props()
@@ -94,9 +94,28 @@
       await refresh()
     })
 
+  // Folders are matched by name across devices, so a new one is named after this device
+  // ("Work (Dell)"); sharing is a deliberate pick from the names other devices already have.
+  let info = $state<{ device: string; shared: string[] } | null>(null)
+  let named = $state(false) // the user typed or picked the name
+  let confirm = $state<Preview | null>(null)
+  $effect(() => {
+    if (step === 'folder' && !info) api.newFolderInfo().then((i) => (info = i), (e) => (error = why(e)))
+  })
+
+  const own = (base: string) => (info?.device ? `${base} (${info.device})` : base)
+
+  const base = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? ''
+
   function chosen(p: string) {
     path = p
-    if (!root) root = p.split(/[\\/]/).filter(Boolean).pop() ?? ''
+    confirm = null
+    if (!named) root = own(base(p))
+  }
+
+  function share(name: string) {
+    named = name !== ''
+    root = name || own(base(path))
   }
 
   async function pick() {
@@ -109,15 +128,20 @@
 
   function camera(p: string) {
     chosen(p)
-    root = 'Camera'
+    root = own('Camera')
+    named = false
     mode = 'upload'
     fromNow = true
     wifiOnly = true
     dirs = null
   }
 
+  // Count first, so a folder far bigger than expected can be stopped before anything goes up.
+  const check = () => go(async () => (confirm = await api.folderSize(path)))
+
   const addFolder = () =>
     go(async () => {
+      confirm = null
       await api.folderAdd(root, path, mode, { fromNow, wifiOnly, chargingOnly })
       await refresh()
       done()
@@ -192,8 +216,8 @@
     {:else}
       <h2>Add a folder</h2>
       <p class="soft">
-        Pick a folder on this {o.phone ? 'phone' : 'computer'}. If another device already has a folder with this name,
-        the two are kept in step.
+        Pick a folder on this {o.phone ? 'phone' : 'computer'}. It gets its own name in Kosha, so it never mixes with
+        another device's folder by accident.
       </p>
       <div class="row">
         <button disabled={busy} onclick={pick}>Choose folder…</button>
@@ -218,7 +242,21 @@
           </div>
         </div>
       {/if}
-      <label class="field">Name in Kosha <input bind:value={root} placeholder="Documents" /></label>
+      <label class="field"
+        >Name in Kosha <input bind:value={root} oninput={() => (named = true)} placeholder={own('Documents')} /></label
+      >
+      {#if info?.shared.length}
+        <label class="field"
+          >Or share with a folder your other devices have
+          <select value={info.shared.includes(root) ? root : ''} onchange={(e) => share(e.currentTarget.value)}>
+            <option value="">Don't share (keep it separate)</option>
+            {#each info.shared as n (n)}<option value={n}>{n}</option>{/each}
+          </select></label
+        >
+        {#if info.shared.includes(root)}
+          <p class="soft">Files in this folder and in "{root}" on your other devices will be kept the same.</p>
+        {/if}
+      {/if}
       <span class="soft">Which way changes go</span>
       <div class="seg">
         {#each ['both', 'send', 'receive', 'upload'] as const as m (m)}
@@ -231,10 +269,24 @@
       <label class="check"><input type="checkbox" bind:checked={fromNow} /> Only files from now on</label>
       <label class="check"><input type="checkbox" bind:checked={wifiOnly} /> Only on Wi-Fi</label>
       <label class="check"><input type="checkbox" bind:checked={chargingOnly} /> Only while charging</label>
-      <div class="row" style="margin-top:14px">
-        <button class="main" disabled={busy || !path || !root} onclick={addFolder}>Add folder</button>
-        {#if cancel}<button onclick={cancel}>Cancel</button>{/if}
-      </div>
+      {#if confirm}
+        <div class="card confirm">
+          <h3>Sync "{root}"?</h3>
+          <p>
+            {confirm.files.toLocaleString()}{confirm.more ? '+' : ''} files, {size(confirm.bytes)}.
+            {#if fromNow}Only files from now on are sent; these stay where they are.{/if}
+          </p>
+          <div class="row">
+            <button class="main" disabled={busy} onclick={addFolder}>Sync</button>
+            <button onclick={() => (confirm = null)}>Cancel</button>
+          </div>
+        </div>
+      {:else}
+        <div class="row" style="margin-top:14px">
+          <button class="main" disabled={busy || !path || !root} onclick={check}>Add folder</button>
+          {#if cancel}<button onclick={cancel}>Cancel</button>{/if}
+        </div>
+      {/if}
     {/if}
     {#if error}<p class="error">{error}</p>{/if}
   </div>
