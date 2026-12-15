@@ -4,6 +4,20 @@ All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5] - 2026-12-15
+
+Test version: one work folder kept the same on Linux and Windows.
+
+### Added
+
+- Names left out wherever they are in a folder: build output each computer makes for itself
+  (`node_modules`, `target`, `.venv`, `__pycache__`, `.gradle`), system clutter, git lock files,
+  and secrets (`.env`, `*.pem`, `*.key`, SSH keys, keystores). On by default for new folders;
+  change the list on the folder's page, or sync one file anyway. `.git` itself syncs.
+- Files from another device that this computer cannot hold under their names (Windows-reserved
+  names or characters, or two names that differ only in capitals) are left alone, and Kosha
+  lists them so you can rename them on the device that has them.
+
 ### Fixed
 
 - On Windows the window's browser cache is kept in Kosha's own data folder, not in a separate

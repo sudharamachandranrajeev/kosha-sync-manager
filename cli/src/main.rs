@@ -156,6 +156,10 @@ fn report(name: &str, r: &SyncReport) {
     }
     list("Conflicts (both versions kept)", &r.conflicts);
     list("Skipped", &r.skipped);
+    list(
+        "Not kept here (rename on the device that has them)",
+        &r.refused,
+    );
     list("FAILED", &r.failed);
 }
 
@@ -239,6 +243,7 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
                 mode: m,
                 rules: Vec::new(),
                 paused: false,
+                skip: kosha_core::skip::default_skip(),
                 ..Default::default()
             })?;
             println!(
@@ -246,6 +251,10 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
                 arg(1)?,
                 path.display(),
                 mode_name(m)
+            );
+            println!(
+                "Left out wherever they are (change this in the app): {}",
+                kosha_core::skip::DEFAULT_SKIP.join(" ")
             );
         }
         "rule" | "unrule" => {

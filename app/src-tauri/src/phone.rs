@@ -155,11 +155,22 @@ fn pass(k: &Kosha, now: Conditions, moving: &mut dyn FnMut(&str, &str, u64, u64)
         } else {
             format!("{root} could not sync: {error}")
         }),
-        RunEvent::Synced { root, report } if report.held_deletes > 0 => needs.push(format!(
-            "Kosha held {} in {root}: {}.",
-            crate::plural(report.held_deletes, "deletion", "deletions"),
-            report.held_reason.as_deref().unwrap_or("too many at once")
-        )),
+        RunEvent::Synced { root, report } => {
+            if report.held_deletes > 0 {
+                needs.push(format!(
+                    "Kosha held {} in {root}: {}.",
+                    crate::plural(report.held_deletes, "deletion", "deletions"),
+                    report.held_reason.as_deref().unwrap_or("too many at once")
+                ));
+            }
+            if !report.refused.is_empty() {
+                needs.push(format!(
+                    "{} in {root} cannot be kept on this phone under {} name.",
+                    crate::plural(report.refused.len() as u64, "file", "files"),
+                    if report.refused.len() == 1 { "its" } else { "their" }
+                ));
+            }
+        }
         RunEvent::Moving { root, sending, no, of } => {
             if let Some(text) = crate::moving_text(sending, no, of)
                 && (no == of || shown.is_none_or(|at| at.elapsed().as_secs() >= 1))

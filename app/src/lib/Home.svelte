@@ -84,6 +84,8 @@
           <button onclick={() => open('conflicts')}>Settle</button>
         {:else if n.kind === 'damaged'}
           <button disabled={busy === 'check'} onclick={check}>Check again</button>
+        {:else if n.kind === 'refused'}
+          <button onclick={() => open('folder', n.root)}>See which</button>
         {:else if n.kind === 'missing' || n.kind === 'failed'}
           {#if n.root}<button onclick={() => open('folder', n.root)}>Open folder</button>{/if}
           <button onclick={() => api.syncNow()}>Try again</button>

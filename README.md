@@ -41,6 +41,13 @@ storage costs nothing. Everything is encrypted on your device before it leaves.
   file is sent again from any device that still has an intact copy.
 - 🔁 **Both ways, or one way, per path.** Each folder syncs both ways, send only or receive
   only, and any part of it can have its own rule, or be left out.
+- 🧹 **Leaves out what each computer makes for itself.** `node_modules`, `target`, `.venv` and
+  similar folders, and secrets such as `.env` and key files, stay where they are, wherever they
+  sit in the folder. You can change the list, and sync one secret file on purpose. Git
+  repositories (`.git`) sync like any other folder.
+- 🪟 **Safe between Linux and Windows.** A file named in a way Windows cannot hold (`a:b.txt`,
+  `CON`, a name ending in a dot) or that differs from another only in capitals is left where it
+  is, and Kosha tells you which ones to rename. Nothing is broken or deleted.
 - 🗑️ **Nothing overwritten in place.** A file a sync replaces or deletes moves to the folder's
   `.kosha-trash` for 30 days, and Kosha keeps its earlier versions for 30 days too.
 - 🛑 **Careful with deletions.** If a sync would delete a large part of a folder at once, in
@@ -144,6 +151,8 @@ After that Kosha lives in the tray. Closing the window does not stop it; **Quit 
 tray menu does. In the window you can:
 
 - set rules for sub-folders, with a count of how many files each rule covers before you save it;
+- change what is **Left out everywhere** (open the folder; remove a name with ×, or type one and
+  choose **Leave out**), or type a path and choose **Sync this one anyway**;
 - settle clashes: keep yours, keep theirs, or keep both;
 - put back files from the trash, or save an earlier version of a file beside it;
 - see the latest changes, pause, and choose whether Kosha starts when you log in.
@@ -262,6 +271,16 @@ everything else.
 
 No. The Brahma server stores only encrypted records. teldrive and Telegram store only encrypted
 packs with random names.
+</details>
+
+<details>
+<summary><b>Can I sync a code folder with git repositories in it?</b></summary>
+
+Yes. `.git` folders sync like everything else, so commits and branches reach your other
+computer. Git's lock files are left out, and so are build folders like `node_modules` and
+`target`, which each computer makes for itself. Commit or stop working on one computer before
+you switch to the other: if both change the same repository between syncs, Kosha keeps both
+copies of the changed files and git may need tidying.
 </details>
 
 ## 🛠️ For developers

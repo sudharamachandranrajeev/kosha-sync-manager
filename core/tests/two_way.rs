@@ -731,3 +731,81 @@ fn camera_folder_uploads_only() {
     sync(&laptop);
     assert!(lap.join("DCIM/new.jpg").exists() && !lap.join("DCIM/old.jpg").exists());
 }
+
+#[test]
+#[ignore]
+fn skip_patterns_and_git() {
+    let (td_url, td_key, script) = needs();
+    let server = start_server(&script);
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (da, db) = (tmp.path().join("tree-a"), tmp.path().join("tree-b"));
+    let a = device(&tmp.path().join("home-a"));
+    let b = device(&tmp.path().join("home-b"));
+    a.hub
+        .sign_up(&server.url, EMAIL, PASSWORD, &server.setup)
+        .unwrap();
+    b.hub.sign_in(&server.url, EMAIL, PASSWORD).unwrap();
+    a.connect(&td_url, &td_key).unwrap();
+    let root = format!("s{}", std::process::id());
+    for (k, d) in [(&a, &da), (&b, &db)] {
+        std::fs::create_dir_all(d).unwrap();
+        k.set_folder(FolderRow {
+            root: root.clone(),
+            path: d.to_string_lossy().into_owned(),
+            mode: Mode::Both,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    b.hub.sync().unwrap();
+
+    // Skip patterns: build output and secrets stay on each device, wherever they are; a git
+    // repository goes across except its lock files; a rule brings one secret back.
+    for k in [&a, &b] {
+        let mut f = k.my_folders().unwrap().remove(0);
+        f.skip = kosha_core::skip::default_skip();
+        k.set_folder(f).unwrap();
+    }
+    write(&da, "code/app/node_modules/x/index.js", b"dep");
+    write(&da, "code/target/debug/app", b"build");
+    write(&da, "code/.env", b"TOKEN=1");
+    write(&da, "code/site/.env", b"PUBLIC=1");
+    write(&da, "code/.git/HEAD", b"ref: refs/heads/main");
+    write(&da, "code/.git/index.lock", b"busy");
+    write(&da, "code/src/main.rs", b"fn main() {}");
+    set_rules(
+        &a,
+        vec![Rule {
+            path: "code/site/.env".into(),
+            mode: Mode::Both,
+        }],
+    );
+    let r = sync(&a);
+    assert_eq!(r.sent_new, 3, "HEAD, main.rs and the kept .env: {r:?}");
+    // Each device decides about its own secrets: B takes the .env only once it has the rule too.
+    let r = sync(&b);
+    assert_eq!(r.received, 2, "{r:?}");
+    assert!(!db.join("code/site/.env").exists());
+    set_rules(
+        &b,
+        vec![Rule {
+            path: "code/site/.env".into(),
+            mode: Mode::Both,
+        }],
+    );
+    assert_eq!(sync(&b).received, 1);
+    assert!(db.join("code/.git/HEAD").exists() && db.join("code/site/.env").exists());
+    for left in [
+        "code/app/node_modules",
+        "code/target",
+        "code/.env",
+        "code/.git/index.lock",
+    ] {
+        assert!(!db.join(left).exists(), "{left} stays on A");
+    }
+    // Removing the left-out files on A is not a deletion anywhere.
+    // Removing the left-out files on A is not a deletion anywhere.
+    std::fs::remove_dir_all(da.join("code/app")).unwrap();
+    assert_eq!(sync(&a).sent_deleted, 0);
+    drop(server);
+}

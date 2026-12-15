@@ -18,6 +18,7 @@ pub mod pack;
 pub mod power;
 pub mod releases;
 pub mod run;
+pub mod skip;
 pub mod teldrive;
 
 use std::path::PathBuf;

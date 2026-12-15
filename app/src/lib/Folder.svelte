@@ -12,6 +12,21 @@
   let removing = $state(false)
   let allowing = $state(false)
   const held = $derived(needs.find((n) => n.kind === 'held'))
+  let pattern = $state('')
+  let keep = $state('')
+
+  function addSkip() {
+    const p = pattern.trim()
+    if (p && !(f.skip ?? []).includes(p)) save({ skip: [...(f.skip ?? []), p] })
+    pattern = ''
+  }
+
+  /** Sync one file or sub-folder that a pattern leaves out, the folder's way. */
+  function addKeep() {
+    const p = keep.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (p) setRule(p, f.mode)
+    keep = ''
+  }
 
   async function save(change: Partial<FolderView>) {
     error = ''
@@ -64,6 +79,19 @@
 {#each needs as n (n.text)}
   <div class="need" role="alert"><span>{n.text}</span></div>
 {/each}
+
+{#if f.refused?.length}
+  <div class="card">
+    <h2 style="margin-top:0">Files this computer cannot keep</h2>
+    <p>
+      These came from another device, but this computer cannot hold them under their names. Kosha leaves them as they
+      are in storage and on the other device. Rename them there and they arrive here at the next sync.
+    </p>
+    <ul class="refused">
+      {#each f.refused as r (r)}<li>{r}</li>{/each}
+    </ul>
+  </div>
+{/if}
 
 {#if held}
   <div class="card">
@@ -124,6 +152,36 @@
   <RuleNode root={f.root} rel="" rules={f.rules ?? []} {setRule} {busy} />
 </div>
 
+<h2>Left out everywhere</h2>
+<p class="soft">
+  Files and folders with these names are not synced, wherever they are in {f.root}: things each computer makes for itself,
+  and secrets such as .env and key files. * stands for any letters. Remove a name to sync it again. This list is for this
+  computer only: to sync a secret file between two computers, choose <b>Sync this one anyway</b> on both.
+</p>
+<div class="chips">
+  {#each f.skip ?? [] as p (p)}
+    <span class="chip"
+      >{p}
+      <button
+        class="x"
+        aria-label="Stop leaving out {p}"
+        disabled={busy}
+        onclick={() => save({ skip: (f.skip ?? []).filter((x) => x !== p) })}>×</button
+      ></span
+    >
+  {:else}
+    <span class="soft">Nothing is left out.</span>
+  {/each}
+</div>
+<form class="row" onsubmit={(e) => (e.preventDefault(), addSkip())}>
+  <input bind:value={pattern} placeholder="A name, like node_modules or *.log" aria-label="Name to leave out" />
+  <button disabled={busy || !pattern.trim()}>Leave out</button>
+</form>
+<form class="row" style="margin-top:8px" onsubmit={(e) => (e.preventDefault(), addKeep())}>
+  <input bind:value={keep} placeholder="A path inside {f.root}, like site/.env" aria-label="Path to sync anyway" />
+  <button disabled={busy || !keep.trim()}>Sync this one anyway</button>
+</form>
+
 {#if error}<p class="error">{error}</p>{/if}
 
 <h2>Lately</h2>
@@ -144,6 +202,36 @@
   .tree {
     padding: 8px 10px;
     max-height: 360px;
+    overflow: auto;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px 4px 2px 10px;
+    border-radius: 999px;
+    background: var(--card, rgba(127, 127, 127, 0.12));
+    font-family: ui-monospace, monospace;
+    font-size: 0.9em;
+  }
+  .chip .x {
+    border: none;
+    background: none;
+    padding: 0 6px;
+    min-width: 0;
+  }
+  .refused {
+    margin: 0;
+    padding-left: 20px;
+    font-family: ui-monospace, monospace;
+    font-size: 0.9em;
+    max-height: 200px;
     overflow: auto;
   }
 </style>

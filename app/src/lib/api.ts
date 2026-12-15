@@ -20,9 +20,13 @@ export interface Folder {
   since?: number
   wifiOnly?: boolean
   chargingOnly?: boolean
+  /** Names and patterns left out wherever they are (node_modules, .env, *.key). */
+  skip?: string[]
 }
 
 export interface FolderView extends Folder {
+  /** Files from other devices this computer cannot hold under their names ("path: why"). */
+  refused: string[]
   files: number
   bytes: number
   lastSynced: number | null
@@ -73,7 +77,7 @@ export interface Kept {
 }
 
 export interface Need {
-  kind: 'failed' | 'held' | 'conflicts' | 'damaged' | 'missing'
+  kind: 'failed' | 'held' | 'conflicts' | 'damaged' | 'missing' | 'refused'
   root: string
   text: string
 }

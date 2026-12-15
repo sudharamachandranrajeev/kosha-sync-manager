@@ -105,6 +105,10 @@ pub struct SyncReport {
     pub repaired: u64,
     pub failed: Vec<String>,
     pub skipped: Vec<String>,
+    /// `path: why`: files from other devices this computer cannot hold under that name
+    /// (Windows refuses `a:b.txt`; two names that differ only in capitals). Left alone until
+    /// renamed on the device that has them.
+    pub refused: Vec<String>,
     /// What this sync did, file by file (also kept in this device's activity log).
     pub changes: Vec<Change>,
 }
@@ -601,9 +605,21 @@ impl Kosha {
             .collect();
         paths.sort();
         paths.dedup();
+        // Only files this disk never had: one it had and lost is a deletion or a rename here.
+        let refuse = refused_here(
+            &disk,
+            index
+                .iter()
+                .filter(|(p, (_, r))| r.deleted.is_none() && !bases.contains_key(*p))
+                .map(|(p, _)| p),
+        );
         for path in paths {
             let mode = folder.mode_for(path);
             if mode == Mode::Off {
+                continue;
+            }
+            if let Some(why) = refuse.get(path.as_str()) {
+                report.refused.push(format!("{path}: {why}"));
                 continue;
             }
             let d = disk.get(path);
@@ -1704,6 +1720,45 @@ impl FolderRow {
     }
 }
 
+/// This computer's disk refuses some names and ignores capitals: Windows, and a phone's shared
+/// storage.
+const LIMITED_NAMES: bool = cfg!(any(windows, target_os = "android"));
+
+/// Paths from elsewhere that this computer cannot hold, with why. Files already on this disk
+/// are fine by definition, and win a clash of capitals. (Renaming `Notes.txt` to `notes.txt`
+/// here is not a clash: the old name is in the baselines, which the caller leaves out.)
+fn refused_here<'a>(
+    disk: &'a HashMap<String, OnDisk>,
+    others: impl Iterator<Item = &'a String>,
+) -> HashMap<String, String> {
+    if !LIMITED_NAMES {
+        return HashMap::new();
+    }
+    refused(disk.keys(), others)
+}
+
+fn refused<'a>(
+    disk: impl Iterator<Item = &'a String> + Clone,
+    others: impl Iterator<Item = &'a String>,
+) -> HashMap<String, String> {
+    let here: HashSet<&String> = disk.clone().collect();
+    let others: Vec<&String> = others.filter(|p| !here.contains(p)).collect();
+    let mut out: HashMap<String, String> = others
+        .iter()
+        .filter_map(|p| crate::skip::windows_refuses(p).map(|why| (p.to_string(), why.to_string())))
+        .collect();
+    let fine = others.iter().copied().filter(|p| !out.contains_key(*p));
+    for (p, with) in crate::skip::case_clashes(disk, fine) {
+        out.insert(
+            p,
+            format!(
+                "it differs from {with} only in capitals, and this computer treats them as one name"
+            ),
+        );
+    }
+    out
+}
+
 /// Every regular file in the folder, leaving out the trash, Kosha's temporary files (removed:
 /// they are left over from a sync that was cut short) and parts that are off. The flag is set
 /// when part of the folder could not be read, so missing files there are not deletions.
@@ -2154,6 +2209,21 @@ impl Pusher<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_this_computer_cannot_hold() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let disk = s(&["Notes.txt", "a:b.txt"]);
+        let index = s(&["notes.txt", "Notes.txt", "x/c:d.txt", "ok.txt", "a:b.txt"]);
+        let r = refused(disk.iter(), index.iter());
+        assert!(r["notes.txt"].contains("capitals"));
+        assert!(r["x/c:d.txt"].contains("Windows"));
+        // Already on this disk: fine, whatever its name.
+        assert!(
+            !r.contains_key("Notes.txt") && !r.contains_key("a:b.txt") && !r.contains_key("ok.txt")
+        );
+        assert_eq!(r.len(), 2);
+    }
 
     #[test]
     fn paths_cannot_escape_the_folder() {

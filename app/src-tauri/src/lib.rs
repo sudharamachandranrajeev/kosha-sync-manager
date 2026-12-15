@@ -58,6 +58,8 @@ struct Live {
     failures: BTreeMap<String, Failure>,
     /// Folder name → (deletions held, why).
     held: BTreeMap<String, (u64, String)>,
+    /// Folder name → files this computer cannot hold under their names (`path: why`).
+    refused: BTreeMap<String, Vec<String>>,
     damaged: Vec<String>,
     /// Folder name → why it waits by its own rule ("waiting for Wi-Fi").
     waiting: BTreeMap<String, &'static str>,
@@ -112,7 +114,7 @@ fn msg(e: Error) -> String {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Need {
-    /// failed, held, conflicts, damaged, missing
+    /// failed, held, conflicts, damaged, missing, refused
     kind: &'static str,
     root: String,
     text: String,
@@ -131,6 +133,8 @@ struct FolderView {
     waiting: Option<&'static str>,
     /// Where it is, in words, when its path means nothing to a person (Kosha's own folders).
     place: Option<&'static str>,
+    /// Files this computer cannot hold under their names (`path: why`).
+    refused: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -187,6 +191,21 @@ fn overview(s: &Shared) -> Overview {
                 text: format!("Kosha held {} in {}: {why}.", plural(*n, "deletion", "deletions"), f.root),
             });
         }
+        let refused = live.refused.get(&f.root).cloned().unwrap_or_default();
+        if !refused.is_empty() {
+            needs.push(Need {
+                kind: "refused",
+                root: f.root.clone(),
+                text: format!(
+                    "{} in {} cannot be kept on this {}. Rename {} on the device that has {}.",
+                    plural(refused.len() as u64, "file", "files"),
+                    f.root,
+                    if cfg!(mobile) { "phone" } else { "computer" },
+                    if refused.len() == 1 { "it" } else { "them" },
+                    if refused.len() == 1 { "it" } else { "them" },
+                ),
+            });
+        }
         let last_synced = k.last_synced(&f.root).ok().flatten();
         if let Some(e) = live.failures.get(&f.root) {
             if serious(e, last_synced) {
@@ -210,7 +229,7 @@ fn overview(s: &Shared) -> Overview {
         let (files, bytes) = sizes.get(&f.root).copied().unwrap_or_default();
         let waiting = live.waiting.get(&f.root).copied();
         let place = dir.starts_with(k.home()).then_some("Files you shared to Kosha from other apps");
-        folders.push(FolderView { row: f, files, bytes, last_synced, conflicts, exists, waiting, place });
+        folders.push(FolderView { row: f, files, bytes, last_synced, conflicts, exists, waiting, place, refused });
     }
     if let Some(e) = live.failures.get("") {
         if serious(e, last_contact) {
@@ -408,6 +427,11 @@ fn on_event(app: &AppHandle, e: RunEvent) {
                     Some(why) => live.held.insert(root.to_string(), (report.held_deletes, why.clone())),
                     None => live.held.remove(root),
                 };
+                if report.refused.is_empty() {
+                    live.refused.remove(root);
+                } else {
+                    live.refused.insert(root.to_string(), report.refused.clone());
+                }
                 if let Some(f) = s.kosha.my_folders().ok().and_then(|v| v.into_iter().find(|f| f.root == root)) {
                     let n = manage::conflicts(Path::new(&f.path)).len();
                     live.conflicts.insert(root.to_string(), n);
@@ -691,6 +715,7 @@ async fn folder_add(
                 since: o.from_now.then(now_secs),
                 wifi_only: o.wifi_only,
                 charging_only: o.charging_only,
+                skip: kosha_core::skip::default_skip(),
                 ..Default::default()
             })
             .map_err(msg)?;
@@ -710,6 +735,7 @@ async fn folder_save(app: AppHandle, s: St<'_>, folder: FolderRow) -> Res<()> {
         f.since = folder.since;
         f.wifi_only = folder.wifi_only;
         f.charging_only = folder.charging_only;
+        f.skip = folder.skip.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
         s.kosha.set_folder(f).map_err(msg)?;
         restart(&app, false);
         Ok(())

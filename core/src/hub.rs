@@ -149,6 +149,10 @@ pub struct FolderRow {
     /// Sync only while the device is charging.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub charging_only: bool,
+    /// Patterns left out wherever they are (see `skip::matches`): build output, secrets and
+    /// the like. A rule on a path inside one brings that path back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
 }
 
 /// The network and power right now, for folders that sync only on Wi-Fi or a charger.
@@ -180,9 +184,11 @@ impl FolderRow {
         }
     }
 
-    /// The mode for `path`: the rule for the longest matching path, else the folder's mode.
+    /// The mode for `path`: the rule for the longest matching path; else off if a skip pattern
+    /// covers it; else the folder's mode. (A rule on the whole folder does not undo a pattern.)
     pub fn mode_for(&self, path: &str) -> Mode {
-        self.rules
+        let rule = self
+            .rules
             .iter()
             .filter(|r| {
                 let p = r.path.trim_matches('/');
@@ -192,8 +198,13 @@ impl FolderRow {
                         .strip_prefix(p)
                         .is_some_and(|rest| rest.starts_with('/'))
             })
-            .max_by_key(|r| r.path.trim_matches('/').len())
-            .map_or(self.mode, |r| r.mode)
+            .max_by_key(|r| r.path.trim_matches('/').len());
+        match rule {
+            Some(r) if !r.path.trim_matches('/').is_empty() => r.mode,
+            _ if crate::skip::matches(&self.skip, path) => Mode::Off,
+            Some(r) => r.mode,
+            None => self.mode,
+        }
     }
 }
 
@@ -670,6 +681,25 @@ mod tests {
         assert_eq!(folder.mode_for("build/x.o"), Mode::Off);
         assert_eq!(folder.mode_for("build/keep/a"), Mode::Send);
         assert_eq!(folder.mode_for("builder/a"), Mode::Both);
+        // Skip patterns: off wherever they match, unless a rule on a path inside brings it back.
+        let work = FolderRow {
+            skip: crate::skip::default_skip(),
+            rules: vec![
+                Rule {
+                    path: String::new(),
+                    mode: Mode::Send,
+                },
+                Rule {
+                    path: "site/.env".into(),
+                    mode: Mode::Both,
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(work.mode_for("app/node_modules/x.js"), Mode::Off);
+        assert_eq!(work.mode_for("api/.env"), Mode::Off);
+        assert_eq!(work.mode_for("site/.env"), Mode::Both);
+        assert_eq!(work.mode_for("src/main.rs"), Mode::Send);
         hub.set_folder("f", &folder).unwrap();
         hub.remove(PACKS, &["p1".into()]).unwrap();
         assert!(!hub.has_pack("p1").unwrap());
