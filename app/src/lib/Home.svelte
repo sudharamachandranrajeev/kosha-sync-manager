@@ -97,7 +97,7 @@
     <div class="card update">
       <div class="row" style="justify-content:space-between">
         <span>
-          Kosha {o.update.version} is out{#if o.update.test} (a test version){/if}.
+          Kosha {o.update.version} is out{o.update.test ? ' (a test version)' : ''}.
           {#if o.update.notes}<button class="link" onclick={() => (showNotes = !showNotes)}
               >{showNotes ? 'Hide' : "What's new"}</button
             >{/if}
