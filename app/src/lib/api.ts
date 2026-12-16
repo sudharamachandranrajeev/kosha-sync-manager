@@ -20,8 +20,58 @@ export interface Folder {
   since?: number
   wifiOnly?: boolean
   chargingOnly?: boolean
-  /** Names and patterns left out wherever they are (node_modules, .env, *.key). */
+  /** Parts backed up from here but not synced here (node_modules, /Project/models). */
   skip?: string[]
+}
+
+export type Kind =
+  | 'files'
+  | 'git'
+  | 'secrets'
+  | 'media'
+  | 'models'
+  | 'packages'
+  | 'build'
+  | 'tools'
+  | 'cache'
+  | 'images'
+
+/** One thing to tick: a folder, or files of one type in a project. */
+export interface ChoiceItem {
+  pattern: string
+  sample: string
+  size: number
+  files: number
+  synced: boolean
+}
+
+export interface ChoiceGroup {
+  kind: Kind
+  label: string
+  reason: string
+  size: number
+  files: number
+  /** Empty for the project's own files: they follow the project's tick. */
+  items: ChoiceItem[]
+  syncedByDefault: boolean
+}
+
+export interface ChoiceProject {
+  /** Empty for the files at the top of the folder. */
+  name: string
+  pattern: string
+  sample: string
+  size: number
+  files: number
+  synced: boolean
+  groups: ChoiceGroup[]
+}
+
+export interface Choices {
+  skip: string[]
+  rules: Rule[]
+  projects: ChoiceProject[]
+  totals: { bytes: number; files: number; syncedBytes: number; syncedFiles: number }
 }
 
 export interface FolderView extends Folder {
@@ -188,8 +238,18 @@ export const api = {
   qrPassword: (url: string, flow: string, password: string) =>
     invoke<QrView>('qr_password', { url, flow, password }),
   pickFolder: () => invoke<string | null>('pick_folder'),
-  folderAdd: (root: string, path: string, mode: Mode, options: FolderOptions = {}) =>
-    invoke<void>('folder_add', { root, path, mode, options }),
+  folderAdd: (
+    root: string,
+    path: string,
+    mode: Mode,
+    options: FolderOptions = {},
+    choice: { skip: string[]; rules: Rule[] } | null = null,
+  ) => invoke<void>('folder_add', { root, path, mode, options, skip: choice?.skip, rules: choice?.rules }),
+  chooseScan: (path: string, root: string) => invoke<Choices>('choose_scan', { path, root }),
+  chooseSet: (mode: Mode, skip: string[], rules: Rule[], parts: [string, string][], on: boolean) =>
+    invoke<Choices>('choose_set', { mode, skip, rules, parts, on }),
+  chooseRecommended: (mode: Mode, rules: Rule[]) => invoke<Choices>('choose_recommended', { mode, rules }),
+  chooseClose: () => invoke<void>('choose_close'),
   newFolderInfo: () => invoke<{ device: string; shared: string[] }>('new_folder_info'),
   folderSize: (path: string) => invoke<Preview>('folder_size', { path }),
   listDirs: (path: string | null = null) => invoke<Dirs>('list_dirs', { path }),

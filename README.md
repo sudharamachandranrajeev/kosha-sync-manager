@@ -41,10 +41,13 @@ storage costs nothing. Everything is encrypted on your device before it leaves.
   file is sent again from any device that still has an intact copy.
 - 🔁 **Both ways, or one way, per path.** Each folder syncs both ways, send only or receive
   only, and any part of it can have its own rule, or be left out.
-- 🧹 **Leaves out what each computer makes for itself.** `node_modules`, `target`, `.venv` and
-  similar folders, and secrets such as `.env` and key files, stay where they are, wherever they
-  sit in the folder. You can change the list, and sync one secret file on purpose. Git
-  repositories (`.git`) sync like any other folder.
+- 🛟 **Backs up everything.** Every file in a folder goes to the backup, with the same folder
+  tree and names. A new file is backed up; a deleted file leaves the backup too, and can still
+  be restored for 30 days.
+- ☑️ **You choose what syncs to each computer.** A checkbox screen sorts the folder by project
+  and by kind (code, git history, keys, recordings, AI models, packages, build output, tools,
+  caches) with sizes and a plain reason for each. Kosha ticks what a project needs to build;
+  what can be downloaded or made again stays in the backup only, unless you tick it.
 - 🪟 **Safe between Linux and Windows.** A file named in a way Windows cannot hold (`a:b.txt`,
   `CON`, a name ending in a dot) or that differs from another only in capitals is left where it
   is, and Kosha tells you which ones to rename. Nothing is broken or deleted.
@@ -144,15 +147,16 @@ You can also build Kosha from source (see [For developers](#-for-developers)).
 4. **Add a folder.** Choose a folder and which way changes go. Kosha names it after this device,
    for example "Work (Dell)", so it never mixes with another device's folder by accident. To keep
    it in step with a folder on your other devices, pick that folder under **Or share with a
-   folder your other devices have**. Kosha then shows how many files and how much data the folder
-   holds. Choose **Sync** to start, or **Cancel** if that is more than you expected.
+   folder your other devices have**. Choose **Add folder**: Kosha looks through the folder and
+   shows **What syncs to this computer**, project by project, with the backup size and the sync
+   size at the top. Change any tick, or choose **Use Kosha's picks**. Choose **Back up and sync**
+   to start, or **Cancel**. (A send-only folder just shows its size and **Sync**.)
 
 After that Kosha lives in the tray. Closing the window does not stop it; **Quit Kosha** in the
 tray menu does. In the window you can:
 
 - set rules for sub-folders, with a count of how many files each rule covers before you save it;
-- change what is **Left out everywhere** (open the folder; remove a name with ×, or type one and
-  choose **Leave out**), or type a path and choose **Sync this one anyway**;
+- change what syncs here (open the folder, choose **Choose what syncs here…**, then **Save**);
 - settle clashes: keep yours, keep theirs, or keep both;
 - put back files from the trash, or save an earlier version of a file beside it;
 - see the latest changes, pause, and choose whether Kosha starts when you log in.
@@ -277,8 +281,10 @@ packs with random names.
 <summary><b>Can I sync a code folder with git repositories in it?</b></summary>
 
 Yes. `.git` folders sync like everything else, so commits and branches reach your other
-computer. Git's lock files are left out, and so are build folders like `node_modules` and
-`target`, which each computer makes for itself. Commit or stop working on one computer before
+computer. Git's lock files are never sent. Build folders like `node_modules` and `target` are
+backed up but, unless you tick them, not synced, since each computer makes its own. If two
+computers have their own copy of the same build file, the backup keeps the one changed last;
+neither computer's copy is touched. Commit or stop working on one computer before
 you switch to the other: if both change the same repository between syncs, Kosha keeps both
 copies of the changed files and git may need tidying.
 </details>

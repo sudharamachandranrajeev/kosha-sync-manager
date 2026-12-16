@@ -4,6 +4,30 @@ All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6] - 2026-12-16
+
+Test version: back up everything, sync what each computer needs.
+
+### Added
+
+- A checkbox screen, **What syncs to this computer**, when you add a folder and on each folder's
+  page. It sorts the folder by project and by kind (code and notes, git history, keys and
+  secrets, recordings, AI models, packages, build output, tools, caches, disk images) with
+  sizes, file counts and a plain reason. Kosha ticks what a project needs to build; the rest is
+  unticked. Plain rules, no AI.
+
+### Changed
+
+- Every file in a folder is backed up, including parts that are not synced to this computer.
+  Before, those parts were left out completely. Files that only exist while a program runs
+  (git lock files, Office's `~$` files, `*.swp`) are still never sent.
+- Keys and secrets (`.env`, key files, keystores) sync like other files unless you untick them.
+- A part that is not synced here is backed up from this computer: new and changed files are
+  sent, a deletion here leaves the backup, and if another device has its own copy at the same
+  path, the one changed last is kept. Nothing is ever written to or deleted from a part that is
+  not synced here.
+- A pattern starting with `/` counts from the top of the folder (`/Project/models`).
+
 ## [0.1.0-alpha.5] - 2026-12-15
 
 Test version: one work folder kept the same on Linux and Windows.

@@ -2,7 +2,8 @@
   // First run, step by step: sign in to Brahma, connect storage, add the first folder.
   // Storage is already connected when another device did it, so that step is skipped.
   import { onDestroy } from 'svelte'
-  import { api, why, size, modeText, type Dirs, type Mode, type Overview, type Preview, type QrView } from './api'
+  import { api, why, size, modeText, type Dirs, type Mode, type Overview, type Preview, type QrView, type Rule } from './api'
+  import Choose from './Choose.svelte'
 
   let { o, refresh, done, cancel }: { o: Overview; refresh: () => Promise<void>; done: () => void; cancel: (() => void) | null } =
     $props()
@@ -136,13 +137,29 @@
     dirs = null
   }
 
-  // Count first, so a folder far bigger than expected can be stopped before anything goes up.
-  const check = () => go(async () => (confirm = await api.folderSize(path)))
+  // A folder that takes changes from elsewhere gets the checkbox screen: everything is backed up,
+  // the ticks say what syncs here. One that only sends is counted, so a folder far bigger than
+  // expected can be stopped before anything goes up.
+  let choosing = $state(false)
+  let choice = $state<{ skip: string[]; rules: Rule[] } | null>(null)
+  const check = () => {
+    if (mode === 'both' || mode === 'receive') {
+      choice = null
+      choosing = true
+    } else go(async () => (confirm = await api.folderSize(path)))
+  }
+
+  function stopChoosing() {
+    choosing = false
+    choice = null
+    api.chooseClose()
+  }
 
   const addFolder = () =>
     go(async () => {
       confirm = null
-      await api.folderAdd(root, path, mode, { fromNow, wifiOnly, chargingOnly })
+      await api.folderAdd(root, path, mode, { fromNow, wifiOnly, chargingOnly }, choosing ? choice : null)
+      choosing = false
       await refresh()
       done()
     })
@@ -150,7 +167,7 @@
   onDestroy(() => clearTimeout(timer))
 </script>
 
-<div class="setup">
+<div class="setup" class:wide={choosing}>
   <h1>Set up Kosha</h1>
   <ol class="steps soft">
     <li class:on={step === 'brahma'}>Your Brahma account</li>
@@ -269,7 +286,14 @@
       <label class="check"><input type="checkbox" bind:checked={fromNow} /> Only files from now on</label>
       <label class="check"><input type="checkbox" bind:checked={wifiOnly} /> Only on Wi-Fi</label>
       <label class="check"><input type="checkbox" bind:checked={chargingOnly} /> Only while charging</label>
-      {#if confirm}
+      {#if choosing}
+        <h3>What syncs to this computer</h3>
+        <Choose {path} {root} {mode} bind:choice />
+        <div class="row" style="margin-top:14px">
+          <button class="main" disabled={busy || !choice} onclick={addFolder}>Back up and sync</button>
+          <button onclick={stopChoosing}>Cancel</button>
+        </div>
+      {:else if confirm}
         <div class="card confirm">
           <h3>Sync "{root}"?</h3>
           <p>
@@ -313,6 +337,9 @@
     max-width: 520px;
     margin: 40px auto;
     padding: 0 16px;
+  }
+  .setup.wide {
+    max-width: 820px;
   }
   .steps {
     display: flex;

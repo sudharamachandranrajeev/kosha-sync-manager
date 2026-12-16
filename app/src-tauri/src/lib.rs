@@ -21,10 +21,11 @@ use std::time::{Duration, Instant};
 
 use kosha_core::device::name_for;
 use kosha_core::engine::{Entry, FetchReport, Kosha, SyncOptions, VerifyOptions};
-use kosha_core::hub::{DeviceRow, FileRow, FolderRow, Mode};
+use kosha_core::hub::{DeviceRow, FileRow, FolderRow, Mode, Rule};
 use kosha_core::local::{Activity, Local};
 use kosha_core::manage::{self, Conflict, Keep, Trashed};
 use kosha_core::run::{RunEvent, RunOptions};
+use kosha_core::select::{self, Project, Totals};
 use kosha_core::teldrive::{Login, TelegramLogin};
 use kosha_core::{Error, now_secs};
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,8 @@ struct Shared {
     kosha: Arc<Kosha>,
     live: Mutex<Live>,
     run: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>>,
+    /// The checkbox screen's list for the folder it shows, kept while it is open.
+    choices: Mutex<Option<Vec<Project>>>,
 }
 
 type St<'a> = tauri::State<'a, Shared>;
@@ -686,7 +689,96 @@ struct FolderOptions {
     charging_only: bool,
 }
 
+/// The checkbox screen: what is in a folder by project and kind, and what syncs here.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Choices {
+    skip: Vec<String>,
+    rules: Vec<Rule>,
+    projects: Vec<Project>,
+    totals: Totals,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Counted {
+    files: u64,
+    bytes: u64,
+}
+
+fn choices_from(s: &Shared, folder: &FolderRow) -> Res<Choices> {
+    let mut cached = s.choices.lock().unwrap();
+    let projects = cached.as_mut().ok_or("look through the folder first")?;
+    select::refresh(projects, folder);
+    Ok(Choices {
+        skip: folder.skip.clone(),
+        rules: folder.rules.clone(),
+        totals: select::totals(projects),
+        projects: projects.clone(),
+    })
+}
+
+/// Look through a folder for the checkbox screen. For a folder this computer already syncs the
+/// ticks are its own; for a new one they are the recommended ones. Tells the window how far it
+/// has got with `choose-progress`.
 #[tauri::command]
+async fn choose_scan(app: AppHandle, s: St<'_>, path: String, root: String) -> Res<Choices> {
+    blocking(|| {
+        let _ = s.kosha.hub.sync();
+        let dir = PathBuf::from(&path);
+        let entries = select::entries(&s.kosha, &dir, root.trim(), |files, bytes| {
+            let _ = app.emit("choose-progress", Counted { files, bytes });
+            true
+        })
+        .map_err(msg)?;
+        let projects = select::classify(&entries, None);
+        let folder = match my_folder(&s.kosha, root.trim()) {
+            Ok(f) => f,
+            Err(_) => FolderRow { mode: Mode::Both, skip: select::recommended_skip(&projects), ..Default::default() },
+        };
+        *s.choices.lock().unwrap() = Some(projects);
+        choices_from(&s, &folder)
+    })
+}
+
+/// Tick or untick parts (pattern and a path inside it) on the checkbox screen. Nothing is saved
+/// until the folder is.
+#[tauri::command]
+async fn choose_set(
+    s: St<'_>,
+    mode: Mode,
+    skip: Vec<String>,
+    rules: Vec<Rule>,
+    parts: Vec<(String, String)>,
+    on: bool,
+) -> Res<Choices> {
+    blocking(|| {
+        let mut f = FolderRow { mode, skip, rules, ..Default::default() };
+        for (pattern, sample) in &parts {
+            f.set_synced(pattern, sample, on);
+        }
+        choices_from(&s, &f)
+    })
+}
+
+/// Back to the recommended ticks. Rules that only brought parts back go; rules that send a
+/// sub-folder another way stay.
+#[tauri::command]
+async fn choose_recommended(s: St<'_>, mode: Mode, rules: Vec<Rule>) -> Res<Choices> {
+    blocking(|| {
+        let skip = select::recommended_skip(s.choices.lock().unwrap().as_ref().ok_or("look through the folder first")?);
+        let rules = rules.into_iter().filter(|r| r.mode != mode).collect();
+        choices_from(&s, &FolderRow { mode, skip, rules, ..Default::default() })
+    })
+}
+
+#[tauri::command]
+fn choose_close(s: St) {
+    *s.choices.lock().unwrap() = None;
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn folder_add(
     app: AppHandle,
     s: St<'_>,
@@ -694,6 +786,8 @@ async fn folder_add(
     path: String,
     mode: Mode,
     options: Option<FolderOptions>,
+    skip: Option<Vec<String>>,
+    rules: Option<Vec<Rule>>,
 ) -> Res<()> {
     blocking(|| {
         let root = root.trim().to_string();
@@ -715,10 +809,12 @@ async fn folder_add(
                 since: o.from_now.then(now_secs),
                 wifi_only: o.wifi_only,
                 charging_only: o.charging_only,
-                skip: kosha_core::skip::default_skip(),
+                skip: skip.unwrap_or_else(kosha_core::skip::default_skip),
+                rules: rules.unwrap_or_default(),
                 ..Default::default()
             })
             .map_err(msg)?;
+        *s.choices.lock().unwrap() = None;
         restart(&app, false);
         Ok(())
     })
@@ -1374,6 +1470,7 @@ pub fn run() {
                 live: Mutex::new(Live { notified: notified_before(&kosha), ..Live::default() }),
                 kosha,
                 run: Mutex::new(None),
+                choices: Mutex::new(None),
             });
             #[cfg(desktop)]
             {
@@ -1413,6 +1510,10 @@ pub fn run() {
             background,
             ask_background,
             folder_add,
+            choose_scan,
+            choose_set,
+            choose_recommended,
+            choose_close,
             new_folder_info,
             folder_size,
             folder_save,

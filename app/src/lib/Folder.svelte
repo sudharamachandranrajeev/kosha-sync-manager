@@ -1,8 +1,9 @@
 <script lang="ts">
   // One folder: which way it syncs, rules for its sub-folders, pause, what happened lately,
   // and removing it from Kosha (the files stay).
-  import { api, why, ago, size, modeText, type FolderView, type Mode, type Need } from './api'
+  import { api, why, ago, size, modeText, type FolderView, type Mode, type Need, type Rule } from './api'
   import RuleNode from './RuleNode.svelte'
+  import Choose from './Choose.svelte'
   import Activity from './Activity.svelte'
 
   let { f, needs, back }: { f: FolderView; needs: Need[]; back: () => void } = $props()
@@ -14,6 +15,20 @@
   const held = $derived(needs.find((n) => n.kind === 'held'))
   let pattern = $state('')
   let keep = $state('')
+  let choosing = $state(false)
+  let choice = $state<{ skip: string[]; rules: Rule[] } | null>(null)
+
+  function stopChoosing() {
+    choosing = false
+    choice = null
+    api.chooseClose()
+  }
+
+  async function saveChoice() {
+    if (!choice) return
+    await save({ skip: choice.skip, rules: choice.rules })
+    if (!error) stopChoosing()
+  }
 
   function addSkip() {
     const p = pattern.trim()
@@ -152,11 +167,26 @@
   <RuleNode root={f.root} rel="" rules={f.rules ?? []} {setRule} {busy} />
 </div>
 
-<h2>Left out everywhere</h2>
+<h2>What syncs to this computer</h2>
 <p class="soft">
-  Files and folders with these names are not synced, wherever they are in {f.root}: things each computer makes for itself,
-  and secrets such as .env and key files. * stands for any letters. Remove a name to sync it again. This list is for this
-  computer only: to sync a secret file between two computers, choose <b>Sync this one anyway</b> on both.
+  Everything in {f.root} is backed up. Here you choose which parts this computer also keeps a working copy of. Each
+  computer chooses for itself.
+</p>
+{#if choosing}
+  <Choose path={f.path} root={f.root} mode={f.mode} bind:choice />
+  <div class="row" style="margin-top:10px">
+    <button class="main" disabled={busy || !choice} onclick={saveChoice}>Save</button>
+    <button onclick={stopChoosing}>Cancel</button>
+  </div>
+{:else}
+  <button disabled={busy || !f.exists} onclick={() => (choosing = true)}>Choose what syncs here…</button>
+{/if}
+
+<details class="advanced">
+<summary class="soft">Advanced: name patterns</summary>
+<p class="soft">
+  Files and folders matching these are backed up but not synced to this computer, wherever they are in {f.root}. *
+  stands for any letters; a pattern starting with / counts from the top of the folder.
 </p>
 <div class="chips">
   {#each f.skip ?? [] as p (p)}
@@ -174,13 +204,14 @@
   {/each}
 </div>
 <form class="row" onsubmit={(e) => (e.preventDefault(), addSkip())}>
-  <input bind:value={pattern} placeholder="A name, like node_modules or *.log" aria-label="Name to leave out" />
-  <button disabled={busy || !pattern.trim()}>Leave out</button>
+  <input bind:value={pattern} placeholder="A name, like node_modules or *.log" aria-label="Pattern not to sync here" />
+  <button disabled={busy || !pattern.trim()}>Don't sync here</button>
 </form>
 <form class="row" style="margin-top:8px" onsubmit={(e) => (e.preventDefault(), addKeep())}>
-  <input bind:value={keep} placeholder="A path inside {f.root}, like site/.env" aria-label="Path to sync anyway" />
+  <input bind:value={keep} placeholder="A path inside {f.root}, like site/node_modules" aria-label="Path to sync anyway" />
   <button disabled={busy || !keep.trim()}>Sync this one anyway</button>
 </form>
+</details>
 
 {#if error}<p class="error">{error}</p>{/if}
 
@@ -203,6 +234,13 @@
     padding: 8px 10px;
     max-height: 360px;
     overflow: auto;
+  }
+  .advanced {
+    margin-top: 14px;
+  }
+  .advanced summary {
+    cursor: pointer;
+    margin-bottom: 8px;
   }
   .chips {
     display: flex;

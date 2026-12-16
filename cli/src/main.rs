@@ -22,6 +22,7 @@ Account and storage:
 
 Folders on this device:
   kosha folder add <name> <path> [both|send|receive|upload]
+  kosha folder look <path> [<name>]      what is in a folder, and what would sync here
   kosha folder rule <name> <path-in-folder> both|send|receive|upload|off
   kosha folder unrule <name> <path-in-folder>
   kosha folder pause <name> | resume <name> | remove <name>
@@ -224,6 +225,59 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
             .ok_or_else(|| Error::Message(format!("missing arguments\n\n{HELP}")))
     };
     match arg(0)? {
+        "look" => {
+            let path = std::path::absolute(arg(1)?)?;
+            let name = plain.get(2).map_or("", |s| s.as_str());
+            let entries = kosha_core::select::entries(kosha, &path, name, |_, _| true)?;
+            let mut projects = kosha_core::select::classify(&entries, None);
+            let folder = match my_folder(kosha, name) {
+                Ok(f) => f,
+                Err(_) => FolderRow {
+                    skip: kosha_core::select::recommended_skip(&projects),
+                    ..Default::default()
+                },
+            };
+            kosha_core::select::refresh(&mut projects, &folder);
+            let tick = |on: bool| if on { "[x]" } else { "[ ]" };
+            for p in &projects {
+                let name = if p.name.is_empty() {
+                    "(files at the top)"
+                } else {
+                    &p.name
+                };
+                println!(
+                    "{} {name}  {} in {} files",
+                    tick(p.synced),
+                    size(p.size),
+                    p.files
+                );
+                for g in &p.groups {
+                    let on = p.synced && (g.items.is_empty() || g.items.iter().all(|i| i.synced));
+                    println!(
+                        "    {} {}  {}, {} files. {}",
+                        tick(on),
+                        g.label,
+                        size(g.size),
+                        g.files,
+                        g.reason
+                    );
+                    for i in g.items.iter().take(5) {
+                        println!("          {}  {}", i.pattern, size(i.size));
+                    }
+                    if g.items.len() > 5 {
+                        println!("          … and {} more", g.items.len() - 5);
+                    }
+                }
+            }
+            let t = kosha_core::select::totals(&projects);
+            println!(
+                "\nBacked up: everything, {} in {} files. Syncs to this computer: {} in {} files.",
+                size(t.bytes),
+                t.files,
+                size(t.synced_bytes),
+                t.synced_files
+            );
+        }
         "add" => {
             let path = std::path::absolute(arg(2)?)?;
             let m = plain
@@ -236,16 +290,26 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
                     "a folder is both, send or receive; pause it to stop it".into(),
                 ));
             }
-            kosha.set_folder(FolderRow {
+            // Everything is backed up; Kosha's picks decide what syncs to this computer.
+            let entries = kosha_core::select::entries(kosha, &path, arg(1)?, |_, _| true)?;
+            let projects = kosha_core::select::classify(&entries, None);
+            let mut folder = FolderRow {
                 device: String::new(),
                 root: arg(1)?.to_string(),
                 path: path.to_string_lossy().into_owned(),
                 mode: m,
                 rules: Vec::new(),
                 paused: false,
-                skip: kosha_core::skip::default_skip(),
+                skip: kosha_core::select::recommended_skip(&projects),
                 ..Default::default()
-            })?;
+            };
+            let mut shown = projects.clone();
+            kosha_core::select::refresh(&mut shown, &folder);
+            let t = kosha_core::select::totals(&shown);
+            kosha.set_folder(folder.clone())?;
+            folder
+                .skip
+                .retain(|p| !kosha_core::skip::DEFAULT_SKIP.contains(&p.as_str()));
             println!(
                 "Added '{}' at {} ({}). `kosha sync` or `kosha run` to start.",
                 arg(1)?,
@@ -253,9 +317,19 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
                 mode_name(m)
             );
             println!(
-                "Left out wherever they are (change this in the app): {}",
+                "Backed up: everything, {} in {} files. Syncs to this computer: {} in {} files.",
+                size(t.bytes),
+                t.files,
+                size(t.synced_bytes),
+                t.synced_files
+            );
+            println!(
+                "Not synced here, wherever they are (change this in the app): {}",
                 kosha_core::skip::DEFAULT_SKIP.join(" ")
             );
+            if !folder.skip.is_empty() {
+                println!("Also not synced here: {}", folder.skip.join("  "));
+            }
         }
         "rule" | "unrule" => {
             let mut f = my_folder(kosha, arg(1)?)?;

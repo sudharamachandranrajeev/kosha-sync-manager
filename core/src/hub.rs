@@ -108,6 +108,15 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The same, minus taking changes made elsewhere: the part is backed up from here but not
+    /// synced here.
+    pub fn backup_only(self) -> Mode {
+        match self {
+            Mode::Both => Mode::Send,
+            Mode::Receive => Mode::Off,
+            m => m,
+        }
+    }
     pub fn sends(self) -> bool {
         matches!(self, Mode::Both | Mode::Send | Mode::Upload)
     }
@@ -149,8 +158,9 @@ pub struct FolderRow {
     /// Sync only while the device is charging.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub charging_only: bool,
-    /// Patterns left out wherever they are (see `skip::matches`): build output, secrets and
-    /// the like. A rule on a path inside one brings that path back.
+    /// Patterns not synced to this device, wherever they are (see `skip::matches`): build
+    /// output, packages and the like. They are still backed up from here. A rule on a path
+    /// inside one brings that path back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skip: Vec<String>,
 }
@@ -184,9 +194,13 @@ impl FolderRow {
         }
     }
 
-    /// The mode for `path`: the rule for the longest matching path; else off if a skip pattern
-    /// covers it; else the folder's mode. (A rule on the whole folder does not undo a pattern.)
+    /// The mode for `path`: off for files that only exist while a program runs; else the rule
+    /// for the longest matching path; else backed up only if a skip pattern covers it; else the
+    /// folder's mode. (A rule on the whole folder does not undo a pattern.)
     pub fn mode_for(&self, path: &str) -> Mode {
+        if crate::skip::transient(path) {
+            return Mode::Off;
+        }
         let rule = self
             .rules
             .iter()
@@ -199,13 +213,45 @@ impl FolderRow {
                         .is_some_and(|rest| rest.starts_with('/'))
             })
             .max_by_key(|r| r.path.trim_matches('/').len());
-        match rule {
-            Some(r) if !r.path.trim_matches('/').is_empty() => r.mode,
-            _ if crate::skip::matches(&self.skip, path) => Mode::Off,
-            Some(r) => r.mode,
-            None => self.mode,
+        let mode = rule.map_or(self.mode, |r| r.mode);
+        match crate::skip::depth(&self.skip, path) {
+            // A rule at or inside the part a pattern covers brings that part back.
+            Some(d) if rule.is_some_and(|r| rule_depth(r) >= d) => mode,
+            Some(_) => mode.backup_only(),
+            None => mode,
         }
     }
+
+    /// Whether `path` syncs to this device (it may still be backed up from here when not).
+    pub fn synced_here(&self, path: &str) -> bool {
+        self.mode_for(path).receives()
+    }
+
+    /// Tick or untick a part for syncing here. `pattern` is the part as the checkbox screen
+    /// names it (`/Project/models`, `/Project/**/*.mkv`), `sample` one path inside it.
+    pub fn set_synced(&mut self, pattern: &str, sample: &str, on: bool) {
+        let rule_path = pattern.trim_start_matches('/').to_string();
+        let plain = !pattern.contains(['*', '?']);
+        self.skip.retain(|p| p != pattern);
+        if plain {
+            self.rules.retain(|r| r.path.trim_matches('/') != rule_path);
+        }
+        if on {
+            // Still covered by a wider pattern: a rule on its path brings it back.
+            if !self.synced_here(sample) && plain && self.mode.receives() {
+                self.rules.push(Rule {
+                    path: rule_path,
+                    mode: self.mode,
+                });
+            }
+        } else if self.synced_here(sample) {
+            self.skip.push(pattern.to_string());
+        }
+    }
+}
+
+fn rule_depth(r: &Rule) -> usize {
+    r.path.split('/').filter(|n| !n.is_empty()).count()
 }
 
 /// An earlier version of a file.
@@ -681,25 +727,49 @@ mod tests {
         assert_eq!(folder.mode_for("build/x.o"), Mode::Off);
         assert_eq!(folder.mode_for("build/keep/a"), Mode::Send);
         assert_eq!(folder.mode_for("builder/a"), Mode::Both);
-        // Skip patterns: off wherever they match, unless a rule on a path inside brings it back.
-        let work = FolderRow {
+        // Skip patterns: backed up but not synced here wherever they match, unless a rule at or
+        // inside the matched part brings it back. Files that only exist while a program runs
+        // are never sent.
+        let mut work = FolderRow {
             skip: crate::skip::default_skip(),
             rules: vec![
                 Rule {
                     path: String::new(),
-                    mode: Mode::Send,
+                    mode: Mode::Receive,
                 },
                 Rule {
-                    path: "site/.env".into(),
+                    path: "site/node_modules/keep".into(),
+                    mode: Mode::Both,
+                },
+                Rule {
+                    path: "big".into(),
                     mode: Mode::Both,
                 },
             ],
             ..Default::default()
         };
         assert_eq!(work.mode_for("app/node_modules/x.js"), Mode::Off);
-        assert_eq!(work.mode_for("api/.env"), Mode::Off);
-        assert_eq!(work.mode_for("site/.env"), Mode::Both);
-        assert_eq!(work.mode_for("src/main.rs"), Mode::Send);
+        assert_eq!(work.mode_for("site/node_modules/keep/a"), Mode::Both);
+        assert_eq!(work.mode_for("src/main.rs"), Mode::Receive);
+        assert_eq!(work.mode_for("src/.git/index.lock"), Mode::Off);
+        work.rules.remove(0);
+        assert_eq!(work.mode_for("app/node_modules/x.js"), Mode::Send);
+        assert_eq!(work.mode_for("src/main.rs"), Mode::Both);
+        assert!(work.synced_here("big/models/m.bin"));
+        // Unticking a part inside a folder that has its own rule still takes it out.
+        work.set_synced("/big/models", "big/models/m.bin", false);
+        assert_eq!(work.mode_for("big/models/m.bin"), Mode::Send);
+        assert!(work.synced_here("big/notes.md"));
+        work.set_synced("/big/models", "big/models/m.bin", true);
+        assert!(work.synced_here("big/models/m.bin"));
+        assert!(!work.skip.iter().any(|p| p == "/big/models"));
+        // Ticking a part a wider pattern covers adds a rule for it.
+        work.set_synced("/app/node_modules", "app/node_modules/x.js", true);
+        assert!(work.synced_here("app/node_modules/x.js"));
+        assert!(!work.synced_here("web/node_modules/y.js"));
+        work.set_synced("/app/node_modules", "app/node_modules/x.js", false);
+        assert!(!work.synced_here("app/node_modules/x.js"));
+        assert!(!work.rules.iter().any(|r| r.path == "app/node_modules"));
         hub.set_folder("f", &folder).unwrap();
         hub.remove(PACKS, &["p1".into()]).unwrap();
         assert!(!hub.has_pack("p1").unwrap());

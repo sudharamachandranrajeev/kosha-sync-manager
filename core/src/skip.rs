@@ -1,67 +1,108 @@
-//! What a folder leaves out by pattern ("every node_modules, wherever it is"), and which names
-//! this computer cannot hold (Windows refuses `a:b.txt`, `CON`, a name ending in a dot, and two
-//! names that differ only in capitals).
+//! Which parts of a folder sync to this computer ("every node_modules, wherever it is", is backed
+//! up but not synced here), which files are never sent at all (they only exist while a program
+//! runs), and which names this computer cannot hold (Windows refuses `a:b.txt`, `CON`, a name
+//! ending in a dot, and two names that differ only in capitals).
 
 use std::collections::{HashMap, HashSet};
 
-/// Left out of a new folder unless the person changes the list: things each computer makes for
-/// itself (build output, downloaded packages, system clutter), files that only exist while a
-/// program runs, and secrets.
+/// Not synced to a new folder's computer unless the person ticks them: things each computer
+/// makes for itself (build output, downloaded packages, caches, system clutter). They are still
+/// backed up. The checkbox screen adds what it finds in the folder (models, tools, recordings).
 pub const DEFAULT_SKIP: &[&str] = &[
-    // Build output and downloaded packages: each computer makes its own.
+    // Downloaded packages: each computer installs its own.
     "node_modules",
-    "target",
     ".venv",
+    "site-packages",
     "__pycache__",
     "*.pyc",
     ".gradle",
+    ".dart_tool",
+    ".pub-cache",
+    "pub-cache",
+    // Build output and caches: each computer makes its own.
+    "target",
+    ".svelte-kit",
+    ".next",
+    ".turbo",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "*.pdb",
+    "*.ilk",
     // System clutter.
     "Thumbs.db",
     "desktop.ini",
     ".DS_Store",
-    // Files that only exist while a program runs. A git lock copied to another computer would
-    // stop git there ("Another git process seems to be running").
-    ".git/**/*.lock",
-    "~$*",
-    "*.swp",
-    // Secrets: sync one on purpose with a rule on its path.
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "id_rsa*",
-    "id_ed25519*",
-    "*.keystore",
-    "*.jks",
 ];
+
+/// Never sent, not even to the backup: files that only exist while a program runs. A git lock
+/// copied to another computer would stop git there ("Another git process seems to be running").
+pub const TRANSIENT: &[&str] = &[".git/**/*.lock", "~$*", "*.swp"];
 
 /// The default list, as stored in a folder.
 pub fn default_skip() -> Vec<String> {
     DEFAULT_SKIP.iter().map(|s| s.to_string()).collect()
 }
 
+/// Whether `path` is a file that only exists while a program runs.
+pub fn transient(path: &str) -> bool {
+    TRANSIENT.iter().any(|p| matches_one(p, path))
+}
+
 /// Whether `path` (`/`-separated, inside the folder) falls under one of `patterns`.
 ///
 /// A pattern without `/` matches any one name in the path, so `node_modules` covers every
 /// `node_modules` folder and all that is inside it. A pattern with `/` matches names in a row
-/// anywhere in the path; `**` stands for any number of folders. `*` and `?` work inside a name.
+/// anywhere in the path, or from the top of the folder when it starts with `/`; `**` stands for
+/// any number of folders. `*` and `?` work inside a name.
 pub fn matches(patterns: &[String], path: &str) -> bool {
-    let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
-    patterns.iter().any(|p| {
-        let parts: Vec<&str> = p.split('/').filter(|n| !n.is_empty()).collect();
-        // A match may end before the last name: then the rest is inside a skipped folder.
-        !parts.is_empty() && (0..names.len()).any(|start| run(&parts, &names[start..]))
-    })
+    depth(patterns, path).is_some()
 }
 
-/// Whether `parts` matches names from the start of `names` (more names may follow).
-fn run(parts: &[&str], names: &[&str]) -> bool {
+/// How many names of `path` lead to the outermost part a pattern covers (`a/node_modules/x`
+/// under `node_modules`: 2), or `None` when no pattern covers it.
+pub fn depth(patterns: &[String], path: &str) -> Option<usize> {
+    let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
+    patterns.iter().filter_map(|p| depth_one(p, &names)).min()
+}
+
+fn matches_one(pattern: &str, path: &str) -> bool {
+    let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
+    depth_one(pattern, &names).is_some()
+}
+
+fn depth_one(pattern: &str, names: &[&str]) -> Option<usize> {
+    let parts: Vec<&str> = pattern.split('/').filter(|n| !n.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    // A match may end before the last name: then the rest is inside a matched folder.
+    if pattern.starts_with('/') {
+        run(&parts, names)
+    } else {
+        (0..names.len())
+            .filter_map(|start| run(&parts, &names[start..]).map(|end| start + end))
+            .min()
+    }
+}
+
+/// How many names from the start of `names` the shortest match of `parts` takes (more names
+/// may follow), if it matches.
+fn run(parts: &[&str], names: &[&str]) -> Option<usize> {
     match parts.split_first() {
-        None => true,
-        Some((&"**", rest)) => (0..=names.len()).any(|i| run(rest, &names[i..])),
-        Some((p, rest)) => names
-            .split_first()
-            .is_some_and(|(n, more)| glob(p.as_bytes(), n.as_bytes()) && run(rest, more)),
+        None => Some(0),
+        Some((&"**", rest)) => (0..=names.len())
+            .filter_map(|i| run(rest, &names[i..]).map(|end| i + end))
+            .min(),
+        Some((p, rest)) => {
+            let (n, more) = names.split_first()?;
+            if glob(p.as_bytes(), n.as_bytes()) {
+                run(rest, more).map(|end| end + 1)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -148,13 +189,20 @@ mod tests {
         let d = default_skip();
         assert!(matches(&d, "app/node_modules"));
         assert!(matches(&d, "app/node_modules/x/index.js"));
-        assert!(matches(&d, "Kosha/Code/.git/index.lock"));
-        assert!(matches(&d, ".git/refs/heads/main.lock"));
-        assert!(matches(&d, "web/.env"));
-        assert!(matches(&d, "web/.env.local"));
-        assert!(matches(&d, "keys/id_ed25519.pub"));
+        assert!(transient("Kosha/Code/.git/index.lock"));
+        assert!(transient(".git/refs/heads/main.lock"));
+        assert!(transient("docs/~$report.docx"));
+        assert!(!transient("Cargo.lock"));
+        // Secrets sync like any other file now.
+        assert!(!matches(&d, "web/.env"));
+        assert!(!matches(&d, "keys/id_ed25519.pub"));
         assert!(matches(&d, "a/__pycache__/m.cpython-312.pyc"));
         assert!(!matches(&d, "Kosha/Code/.git/HEAD"));
+        // A pattern starting with / matches from the top only.
+        assert!(matches(&s(&["/a/models"]), "a/models/x.bin"));
+        assert!(!matches(&s(&["/a/models"]), "b/a/models/x.bin"));
+        assert!(matches(&s(&["/a/**/*.mkv"]), "a/x/y.mkv"));
+        assert!(!matches(&s(&["/a/**/*.mkv"]), "b/a/y.mkv"));
         assert!(!matches(&d, "Kosha/Code/.git/objects/ab/cdef"));
         assert!(!matches(&d, "Cargo.lock"));
         assert!(!matches(&d, "app/package-lock.json"));
