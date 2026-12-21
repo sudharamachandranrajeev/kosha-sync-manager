@@ -406,7 +406,7 @@ dependencies = [
 [[package]]
 name = "brahma-sync"
 version = "0.1.0"
-source = "git+https://github.com/sudharamachandranrajeev/brahma-life-suite?branch=feat%2Frust-sync-client#50be1fbff5aa76431a359670c809b42b8974b2c5"
+source = "git+https://github.com/sudharamachandranrajeev/brahma-life-suite?rev=50be1fbff5aa76431a359670c809b42b8974b2c5#50be1fbff5aa76431a359670c809b42b8974b2c5"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "kosha-app"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "android-native-keyring-store",
  "jni 0.21.1",
@@ -2452,16 +2452,15 @@ dependencies = [
 
 [[package]]
 name = "kosha-cli"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "kosha-core",
  "rpassword",
- "serde_json",
 ]
 
 [[package]]
 name = "kosha-core"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "android-native-keyring-store",
  "blake3",

@@ -179,8 +179,14 @@ pub fn dismiss_update(app: AppHandle, s: St, skip: bool) -> Res<()> {
 /// Open the release page of the version on offer (only ever a page of Kosha's own repository).
 #[tauri::command]
 pub fn open_release(app: AppHandle, s: St) -> Res<()> {
-    let page = s.live.lock().unwrap().update.as_ref().map_or(format!("{REPO}/releases"), |u| u.release.page.clone());
-    if !page.starts_with(REPO) {
+    let page = s
+        .live
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .update
+        .as_ref()
+        .map_or(format!("{REPO}/releases"), |u| u.release.page.clone());
+    if page != format!("{REPO}/releases") && !page.starts_with(&format!("{REPO}/")) {
         return Err("That is not one of Kosha's pages.".into());
     }
     app.opener().open_url(page, None::<&str>).map_err(|e| e.to_string())

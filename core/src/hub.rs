@@ -2,9 +2,11 @@
 //! rows on their own Brahma sync server. The server only ever sees ciphertext.
 //!
 //! Tables:
-//! - `kosha_files`: one row per file, keyed by a keyed hash of its folder name and path. It
-//!   holds the file's size, time, BLAKE3 and where its chunks are (or its sealed manifest).
-//!   A deleted file keeps its row, marked `deleted`, so it can be restored.
+//! - `kosha_heads`: one row per device and folder: where that device's list of files is stored
+//!   (a full list and the changes since; see `snap`). A file's entry holds its size, time,
+//!   BLAKE3 and where its chunks are (or its sealed manifest). A deleted file keeps its entry,
+//!   marked `deleted`, so it can be restored.
+//! - `kosha_files`: before alpha.7, one row per file. Still read, never written.
 //! - `kosha_packs`: one row per pack: its teldrive file id, size and BLAKE3.
 //! - `kosha_settings`: the storage server's address and API key, so a new device signed in to
 //!   Brahma never has to see a Telegram code.
@@ -33,10 +35,14 @@ use crate::{Error, Result};
 
 pub const FILES: &str = "kosha_files";
 pub const PACKS: &str = "kosha_packs";
+/// Packs written since alpha.7. Their own table, because an alpha.6 device's clean-up knows only
+/// its own lists of files and would remove packs that only the new lists use.
+pub const NEW_PACKS: &str = "kosha_packs2";
 pub const SETTINGS: &str = "kosha_settings";
 pub const FOLDERS: &str = "kosha_folders";
 pub const VERSIONS: &str = "kosha_versions";
 pub const DEVICES: &str = "kosha_devices";
+pub const HEADS: &str = "kosha_heads";
 const STORAGE_ROW: &str = "storage";
 /// Prefix of Kosha's secrets in the keyring.
 const APP: &str = "kosha";
@@ -61,10 +67,29 @@ pub struct FileRow {
     pub manifest: Option<ChunkRef>,
     /// Brahma device id of the device that wrote this version.
     pub device: String,
+    /// When this version was made: seconds since 1970, and always later than the version it
+    /// replaced, even if this device's clock is behind the other's.
     pub updated: u64,
+    /// `updated` of the version this one replaced; 0 for none. Shows when two devices changed a
+    /// file without having heard of each other.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prev: u64,
     /// When it was deleted (seconds since 1970), for the trash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted: Option<u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl FileRow {
+    /// Whether its contents are still stored (an old deletion's are not).
+    pub fn has_contents(&self) -> bool {
+        self.manifest.is_some()
+            || !self.chunks.is_empty()
+            || self.size == 0 && self.deleted.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -165,6 +190,35 @@ pub struct FolderRow {
     pub skip: Vec<String>,
 }
 
+/// Pointer to an encrypted, zstd-compressed file-index snapshot (full base or incremental delta)
+/// stored inside Kosha's packs on teldrive.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapRef {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<ChunkRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<ChunkRef>,
+    pub hash: String,
+    pub size: u64,
+    #[serde(default)]
+    pub entries: u64,
+}
+
+/// One device's current file-index head for a folder (`kosha_heads`).
+/// Keeps Brahma O(devices * folders) instead of O(files).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeadRow {
+    pub root: String,
+    pub device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<SnapRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deltas: Vec<SnapRef>,
+    pub updated: u64,
+}
+
 /// The network and power right now, for folders that sync only on Wi-Fi or a charger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Conditions {
@@ -252,6 +306,18 @@ impl FolderRow {
 
 fn rule_depth(r: &Rule) -> usize {
     r.path.split('/').filter(|n| !n.is_empty()).count()
+}
+
+/// Versions stored together in one Brahma row, so a rebuild that replaces 100,000 files does not
+/// make 100,000 rows.
+const VERSIONS_PER_ROW: usize = 100;
+
+/// What a `kosha_versions` row holds: many versions, or one (before alpha.7).
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum VersionsRow {
+    Many { versions: Vec<VersionRow> },
+    One(Box<VersionRow>),
 }
 
 /// An earlier version of a file.
@@ -397,6 +463,13 @@ pub struct Hub {
     account: Mutex<Account<Secrets>>,
 }
 
+/// Tells accounts apart without keeping the address.
+fn account_id(server: &str, email: &str) -> String {
+    let server = server.trim().trim_end_matches('/');
+    let of = format!("{server}\0{}", email.trim().to_lowercase());
+    blake3::hash(of.as_bytes()).to_hex().to_string()
+}
+
 fn platform() -> &'static str {
     if cfg!(target_os = "android") {
         "android"
@@ -411,17 +484,31 @@ fn platform() -> &'static str {
 
 fn with_store<T>(dir: &Path, f: impl FnOnce(&mut SyncStore) -> Result<T>) -> Result<T> {
     std::fs::create_dir_all(dir)?;
+    crate::local::restrict_dir(dir);
+    let lock_path = dir.join("brahma.lock");
     let lock = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(dir.join("brahma.lock"))?;
+        .open(&lock_path)?;
+    crate::local::restrict_file(&lock_path);
     lock.lock()?;
-    let conn = rusqlite::Connection::open(dir.join("brahma.db"))?;
+    let db_path = dir.join("brahma.db");
+    let conn = rusqlite::Connection::open(&db_path)?;
+    crate::local::restrict_file(&db_path);
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;",
+    );
     let mut store = SyncStore::open(
         conn,
-        Tables::new(&[], &[FILES, PACKS, SETTINGS, FOLDERS, VERSIONS, DEVICES]),
+        Tables::new(
+            &[],
+            &[
+                FILES, PACKS, NEW_PACKS, SETTINGS, FOLDERS, VERSIONS, DEVICES, HEADS,
+            ],
+        ),
     )
     .map_err(err)?;
     let out = f(&mut store);
@@ -504,6 +591,7 @@ impl Hub {
     /// Sign in to the Brahma account the other Brahma apps use.
     pub fn sign_in(&self, server: &str, email: &str, password: &str) -> Result<()> {
         let device = self.device_id()?;
+        crate::local::Local::open(&self.dir)?.expect_account(&account_id(server, email))?;
         self.acct()
             .sign_in(server.trim(), email, password, &device)
             .map_err(err)
@@ -525,6 +613,7 @@ impl Hub {
         invite: &str,
     ) -> Result<String> {
         let device = self.device_id()?;
+        crate::local::Local::open(&self.dir)?.expect_account(&account_id(server, email))?;
         self.acct()
             .sign_up(server, email, password, invite, &device)
             .map_err(err)
@@ -532,8 +621,28 @@ impl Hub {
 
     /// Forget the account on this device; the rows stay on the server and other devices.
     pub fn sign_out(&self) -> Result<()> {
-        self.acct().sign_out().map_err(err)?;
-        self.with_store(|s| s.reset().map_err(err))
+        let account = self
+            .acct()
+            .session()
+            .ok()
+            .flatten()
+            .map(|a| account_id(&a.server, &a.email))
+            .unwrap_or_default();
+        // A sync under way would go on writing this account's files into the next one's.
+        let _lock = crate::engine::sync_lock(&self.dir, Some(std::time::Duration::from_secs(30)))?;
+        let device = self.device_id()?;
+        // In this order, so that being cut short leaves this device signed in and in good order.
+        crate::local::Local::open(&self.dir)?.forget_account(&device, &account)?;
+        // A device never asks the server for its own rows, so after forgetting them it would miss
+        // them for good, and take older versions from elsewhere for newer. Under a new name it
+        // gets everything back.
+        // The name first: with the old one and nothing in the store, it would never get them.
+        self.with_store(|s| {
+            s.set_local_setting("device.id", &crate::random_id())
+                .map_err(err)?;
+            s.reset().map_err(err)
+        })?;
+        self.acct().sign_out().map_err(err)
     }
 
     /// The account's data key, from which every Kosha key is derived.
@@ -570,11 +679,18 @@ impl Hub {
     }
 
     pub fn packs(&self) -> Result<HashMap<String, PackRow>> {
-        self.with_store(|s| all(s, PACKS))
+        self.with_store(|s| {
+            let mut packs = all(s, PACKS)?;
+            packs.extend(all(s, NEW_PACKS)?);
+            Ok(packs)
+        })
     }
 
     pub fn has_pack(&self, id: &str) -> Result<bool> {
-        self.with_store(|s| Ok(data::<PackRow>(s, PACKS, id)?.is_some()))
+        self.with_store(|s| {
+            Ok(data::<PackRow>(s, NEW_PACKS, id)?.is_some()
+                || data::<PackRow>(s, PACKS, id)?.is_some())
+        })
     }
 
     /// Every file row, keyed by row id (deleted ones included, marked).
@@ -590,7 +706,7 @@ impl Hub {
     ) -> Result<()> {
         self.with_store(|s| {
             if let Some((id, row)) = pack {
-                put(s, PACKS, id, row)?;
+                put(s, NEW_PACKS, id, row)?;
             }
             for (id, row) in files {
                 put(s, FILES, id, row)?;
@@ -607,17 +723,98 @@ impl Hub {
         self.with_store(|s| put(s, FOLDERS, id, row))
     }
 
+    /// Every kept version. The key is its row's id, `/`, and its number in that row.
     pub fn versions(&self) -> Result<HashMap<String, VersionRow>> {
-        self.with_store(|s| all(s, VERSIONS))
+        let rows: HashMap<String, VersionsRow> = self.with_store(|s| all(s, VERSIONS))?;
+        let mut out = HashMap::new();
+        for (id, row) in rows {
+            let many = match row {
+                VersionsRow::Many { versions } => versions,
+                VersionsRow::One(v) => vec![*v],
+            };
+            for (n, v) in many.into_iter().enumerate() {
+                out.insert(format!("{id}/{n}"), v);
+            }
+        }
+        Ok(out)
     }
 
+    /// Keep versions that were replaced at the same time.
     pub fn add_versions(&self, rows: &[VersionRow]) -> Result<()> {
         self.with_store(|s| {
-            for r in rows {
-                put(s, VERSIONS, &crate::random_id(), r)?;
+            for some in rows.chunks(VERSIONS_PER_ROW) {
+                let row = VersionsRow::Many {
+                    versions: some.to_vec(),
+                };
+                put(s, VERSIONS, &crate::random_id(), &row)?;
             }
             Ok(())
         })
+    }
+
+    /// Every folder-index head, keyed by row id (`head\0<device>`, root).
+    pub fn heads(&self) -> Result<HashMap<String, HeadRow>> {
+        self.with_store(|s| all(s, HEADS))
+    }
+
+    /// Write a pack row (if any) and a folder head row in one go.
+    pub fn put_head(
+        &self,
+        pack: Option<(&str, &PackRow)>,
+        head_id: &str,
+        head: &HeadRow,
+    ) -> Result<()> {
+        self.with_store(|s| {
+            if let Some((id, row)) = pack {
+                put(s, NEW_PACKS, id, row)?;
+            }
+            put(s, HEADS, head_id, head)?;
+            Ok(())
+        })
+    }
+
+    /// Record a pack row without writing per-file Brahma rows.
+    pub fn put_pack(&self, id: &str, row: &PackRow) -> Result<()> {
+        self.with_store(|s| put(s, NEW_PACKS, id, row))
+    }
+
+    /// Forget packs that are no longer stored.
+    pub fn remove_packs(&self, ids: &[String]) -> Result<()> {
+        for table in [PACKS, NEW_PACKS] {
+            let here: HashMap<String, serde_json::Value> = self.with_store(|s| all(s, table))?;
+            let some: Vec<String> = ids
+                .iter()
+                .filter(|id| here.contains_key(*id))
+                .cloned()
+                .collect();
+            self.remove(table, &some)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the server has this device's latest version of a row.
+    pub fn is_sent(&self, table: &str, id: &str) -> Result<bool> {
+        self.device_id()?; // makes the tables
+        let conn = rusqlite::Connection::open(self.dir.join("brahma.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let waiting: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM brahma_outbox WHERE tbl = ? AND id = ?)",
+            [table, id],
+            |r| r.get(0),
+        )?;
+        Ok(!waiting)
+    }
+
+    /// Changes whenever a file row from before alpha.7 arrives, without reading them all.
+    pub fn files_stamp(&self) -> Result<String> {
+        self.device_id()?; // makes the tables
+        let conn = rusqlite::Connection::open(self.dir.join("brahma.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(conn.query_row(
+            "SELECT COUNT(*) || ' ' || COALESCE(MAX(hlc), '') FROM brahma_rows WHERE tbl = ?",
+            [FILES],
+            |r| r.get(0),
+        )?)
     }
 
     /// Every device on the account, keyed by device id.
@@ -671,6 +868,7 @@ mod tests {
             manifest: None,
             device: "d".into(),
             updated: 1,
+            prev: 0,
             deleted: None,
         };
         hub.record(Some(("p1", &p)), &[("f1".into(), f.clone())])
@@ -771,7 +969,7 @@ mod tests {
         assert!(!work.synced_here("app/node_modules/x.js"));
         assert!(!work.rules.iter().any(|r| r.path == "app/node_modules"));
         hub.set_folder("f", &folder).unwrap();
-        hub.remove(PACKS, &["p1".into()]).unwrap();
+        hub.remove_packs(&["p1".into()]).unwrap();
         assert!(!hub.has_pack("p1").unwrap());
         assert_eq!(hub.folders().unwrap()["f"], folder);
         let row = serde_json::to_string(&f).unwrap();

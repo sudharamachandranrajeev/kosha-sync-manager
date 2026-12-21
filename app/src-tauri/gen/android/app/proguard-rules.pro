@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Keep JNI entry points and Rust-to-Kotlin callbacks used by SyncWorker.
+-keep class dev.kosha.app.KoshaNative { *; }
+-keepclassmembers class dev.kosha.app.SyncWorker {
+    void moving(java.lang.String, java.lang.String, long, long);
+}

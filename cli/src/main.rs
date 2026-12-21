@@ -228,7 +228,22 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
         "look" => {
             let path = std::path::absolute(arg(1)?)?;
             let name = plain.get(2).map_or("", |s| s.as_str());
-            let entries = kosha_core::select::entries(kosha, &path, name, |_, _| true)?;
+            if name.is_empty() && !path.is_dir() {
+                return Err(Error::Message(format!(
+                    "{} is not a folder",
+                    path.display()
+                )));
+            }
+            let entries = kosha_core::select::entries(kosha, &path, name, |files, bytes| {
+                if files > 0 && files.is_multiple_of(50_000) {
+                    eprint!("\rScanning… {files} files ({})   ", size(bytes));
+                    let _ = std::io::stderr().flush();
+                }
+                true
+            })?;
+            if entries.len() >= 50_000 {
+                eprintln!();
+            }
             let mut projects = kosha_core::select::classify(&entries, None);
             let folder = match my_folder(kosha, name) {
                 Ok(f) => f,
@@ -279,7 +294,19 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
             );
         }
         "add" => {
+            let name = arg(1)?;
+            if my_folder(kosha, name).is_ok() {
+                return Err(Error::Message(format!(
+                    "folder '{name}' already exists on this device"
+                )));
+            }
             let path = std::path::absolute(arg(2)?)?;
+            if !path.is_dir() {
+                return Err(Error::Message(format!(
+                    "{} is not a folder",
+                    path.display()
+                )));
+            }
             let m = plain
                 .get(3)
                 .map(|s| mode(s))
@@ -287,11 +314,20 @@ fn folder_cmd(kosha: &Kosha, plain: &[&String]) -> Result<bool, Error> {
                 .unwrap_or(Mode::Both);
             if m == Mode::Off {
                 return Err(Error::Message(
-                    "a folder is both, send or receive; pause it to stop it".into(),
+                    "a folder is both, send, receive or upload; pause it to stop it".into(),
                 ));
             }
             // Everything is backed up; Kosha's picks decide what syncs to this computer.
-            let entries = kosha_core::select::entries(kosha, &path, arg(1)?, |_, _| true)?;
+            let entries = kosha_core::select::entries(kosha, &path, name, |files, bytes| {
+                if files > 0 && files.is_multiple_of(50_000) {
+                    eprint!("\rScanning… {files} files ({})   ", size(bytes));
+                    let _ = std::io::stderr().flush();
+                }
+                true
+            })?;
+            if entries.len() >= 50_000 {
+                eprintln!();
+            }
             let projects = kosha_core::select::classify(&entries, None);
             let mut folder = FolderRow {
                 device: String::new(),

@@ -4,9 +4,10 @@
 //!   touches), compressed when that helps, and encrypted on this device.
 //! - Chunks are collected into packs of about 64 MB. A pack is one file in teldrive, which keeps
 //!   its bytes in Telegram. Packs are only ever added: never renamed, moved or overwritten.
-//! - The index (which file is made of which chunks, in which pack) is a set of end-to-end
-//!   encrypted rows in the person's Brahma account. Telegram never holds the index, and neither
-//!   teldrive nor Telegram ever sees a file name or a plain byte.
+//! - The index (which file is made of which chunks, in which pack) is published by each device as
+//!   an encrypted list, stored in packs like the files; a small encrypted row in the person's
+//!   Brahma account says which lists are current. Neither teldrive nor Telegram ever sees a file
+//!   name or a plain byte.
 
 pub mod crypto;
 pub mod device;
@@ -20,6 +21,7 @@ pub mod releases;
 pub mod run;
 pub mod select;
 pub mod skip;
+pub mod snap;
 pub mod teldrive;
 
 use std::path::PathBuf;
@@ -58,6 +60,11 @@ impl Error {
             Error::Remote { status, .. } => Some(*status),
             _ => None,
         }
+    }
+
+    /// What was asked for is damaged, or no longer stored: asking again will not help.
+    pub fn is_damage(&self) -> bool {
+        matches!(self, Error::Integrity(_)) || matches!(self.status(), Some(404 | 410))
     }
 
     /// The server or the storage could not be reached at all: this device is offline, or the
@@ -109,11 +116,22 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     s
 }
 
+thread_local! {
+    static TEST_CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: run this thread's clock `ahead` seconds fast, like a laptop set wrong.
+#[doc(hidden)]
+pub fn set_test_clock(ahead: u64) {
+    TEST_CLOCK.set(ahead);
+}
+
 pub fn now_secs() -> u64 {
-    std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    now + TEST_CLOCK.get()
 }
 
 pub(crate) fn random_id() -> String {

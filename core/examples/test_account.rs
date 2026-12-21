@@ -6,7 +6,10 @@
 //!
 //! cargo run -p kosha-core --example test_account -- setup <server> <setup-code> \
 //!     <teldrive-url> <teldrive-key> <folder-name> <folder-path>
+//! cargo run -p kosha-core --example test_account -- join <server> <folder-name> <folder-path>
 //! cargo run -p kosha-core --example test_account -- sync <folder-path>
+//!
+//! `join` is a second laptop on the same account, to try two systems against each other.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +71,9 @@ fn sync(k: &Kosha, allow_mass_delete: bool) -> kosha_core::Result<()> {
         "test laptop: sent {} new, {} changed, {} deleted; received {}, trashed {}; {} the same.",
         r.sent_new, r.sent_changed, r.sent_deleted, r.received, r.trashed, r.same
     );
+    for x in r.failed.iter().chain(&r.refused).chain(&r.conflicts) {
+        println!("test laptop: {x}");
+    }
     if let Some(why) = &r.held_reason {
         println!("test laptop: held {} deletions: {why}", r.held_deletes);
     }
@@ -91,11 +97,23 @@ fn main() -> kosha_core::Result<()> {
             println!("Signed up {EMAIL}.");
             sync(&k, false)
         }
+        [cmd, server, root, path] if cmd == "join" => {
+            let k = laptop(path);
+            k.hub.sign_in(server, EMAIL, PASSWORD)?;
+            k.set_folder(FolderRow {
+                root: root.clone(),
+                path: path.clone(),
+                mode: Mode::Both,
+                ..Default::default()
+            })?;
+            k.rename_device("second laptop")?;
+            sync(&k, false)
+        }
         [cmd, path] if cmd == "sync" => sync(&laptop(path), false),
         [cmd, flag, path] if cmd == "sync" && flag == "--delete" => sync(&laptop(path), true),
         _ => {
             eprintln!(
-                "usage: test_account setup <server> <setup-code> <teldrive-url> <teldrive-key> <folder-name> <folder-path>\n       test_account sync [--delete] <folder-path>"
+                "usage: test_account setup <server> <setup-code> <teldrive-url> <teldrive-key> <folder-name> <folder-path>\n       test_account join <server> <folder-name> <folder-path>\n       test_account sync [--delete] <folder-path>"
             );
             std::process::exit(2);
         }

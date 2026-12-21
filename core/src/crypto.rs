@@ -100,8 +100,24 @@ impl Keys {
             })?;
         let plain = match body[0] {
             0 => body[1..].to_vec(),
-            1 => zstd::stream::decode_all(&body[1..])
-                .map_err(|e| Error::Integrity(format!("chunk {id}: {e}")))?,
+            1 => {
+                use std::io::Read;
+                // Cap decompressed size (64 MiB) so a corrupt or hostile payload cannot OOM.
+                const MAX_PLAIN: u64 = 64 * 1024 * 1024;
+                let decoder = zstd::stream::read::Decoder::new(&body[1..])
+                    .map_err(|e| Error::Integrity(format!("chunk {id}: {e}")))?;
+                let mut out = Vec::new();
+                decoder
+                    .take(MAX_PLAIN + 1)
+                    .read_to_end(&mut out)
+                    .map_err(|e| Error::Integrity(format!("chunk {id}: {e}")))?;
+                if out.len() as u64 > MAX_PLAIN {
+                    return Err(Error::Integrity(format!(
+                        "chunk {id}: decompressed size exceeds limit"
+                    )));
+                }
+                out
+            }
             f => return Err(Error::Integrity(format!("chunk {id}: unknown flag {f}"))),
         };
         if self.chunk_id(&plain) != id {

@@ -6,6 +6,7 @@
   let { o, open, add }: { o: Overview; open: (p: Page, root?: string) => void; add: () => void } = $props()
 
   let error = $state('')
+  let notice = $state('')
   let busy = $state('')
 
   let arming = $state('')
@@ -25,9 +26,11 @@
 
   async function check() {
     busy = 'check'
+    error = ''
+    notice = ''
     try {
       const r = await api.checkNow()
-      error = r.packsBad.length ? '' : `Checked ${r.packsChecked} packs again: all readable now.`
+      notice = r.packsBad.length ? '' : `Checked ${r.packsChecked} packs again: all readable now.`
     } catch (e) {
       error = why(e)
     } finally {
@@ -122,7 +125,8 @@
       {/if}
     </div>
   {/if}
-  {#if error}<p class="error">{error}</p>{/if}
+  {#if notice}<p class="soft">{notice} <button onclick={() => (notice = '')}>Clear</button></p>{/if}
+  {#if error}<p class="error">{error} <button onclick={() => (error = '')}>Clear</button></p>{/if}
 </div>
 
 <div class="row" style="justify-content:space-between;margin-top:18px">

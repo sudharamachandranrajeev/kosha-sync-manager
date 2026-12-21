@@ -40,8 +40,8 @@ ips="$(printf '%s\n' "$text" | grep -aoE '\b(10|100|172|192)\.[0-9]{1,3}\.[0-9]{
   awk -F. '($1==10)||($1==100&&$2>=64&&$2<128)||($1==172&&$2>=16&&$2<32)||($1==192&&$2==168)' | sort -u || true)"
 [[ -z $ips ]] || flag "private or tailnet addresses: $(tr '\n' ' ' <<<"$ips")"
 
-# /home/user and /home/me are the placeholders used in docs, tests and previews.
-paths="$(printf '%s\n' "$text" | grep -aoE '/(home|Users)/[A-Za-z0-9._-]+' | grep -vE '^/(home|Users)/(user|me)$' | sort -u || true)"
+# /home/user, /home/me, and C:\Users\user are the placeholders used in docs, tests and previews.
+paths="$(printf '%s\n' "$text" | grep -aoE '(/(home|Users)/|[A-Za-z]:[/\\]Users[/\\])[A-Za-z0-9._-]+' | grep -viE '^((/(home|Users)/|[A-Za-z]:[/\\]Users[/\\])(user|me|you|name|public|default))$' | sort -u || true)"
 [[ -z $paths ]] || flag "home-folder paths: $(tr '\n' ' ' <<<"$paths")"
 
 nets="$(printf '%s\n' "$text" | grep -aoiE '[a-z0-9-]+\.[a-z0-9-]+\.ts\.net' | grep -viE '^(host|node)\.(tailnet|example)\.ts\.net$' | sort -u || true)"
@@ -69,10 +69,12 @@ if gitleaks version >/dev/null 2>&1; then
     gitleaks git --no-banner --redact --staged . >&2 || flag "gitleaks found secrets in staged changes"
     # The files as staged, as a folder, so per-file exceptions in .gitleaks.toml apply.
     tree="$(mktemp -d)"
+    trap 'rm -rf "$tree"' EXIT
     git checkout-index -a --prefix="$tree/"
     cp .gitleaks.toml "$tree/" 2>/dev/null || true
     (cd "$tree" && gitleaks dir --no-banner --redact .) >&2 || flag "gitleaks found secrets in the files"
     rm -rf "$tree"
+    trap - EXIT
   fi
 elif [[ ${KOSHA_ALLOW_NO_GITLEAKS:-} == 1 ]]; then
   printf 'check-public: gitleaks not installed; secret scan skipped\n' >&2

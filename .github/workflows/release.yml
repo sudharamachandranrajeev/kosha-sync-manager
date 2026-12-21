@@ -66,11 +66,12 @@ jobs:
         working-directory: app
         run: |
           npm ci
+          npm audit --omit=dev --audit-level=high
           npm run check
           npm run build
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
       - name: Leak scan
         run: |
           v=8.30.1
@@ -84,6 +85,7 @@ jobs:
 
   create:
     needs: check
+    environment: release
     runs-on: ubuntu-24.04
     permissions:
       contents: write

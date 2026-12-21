@@ -594,7 +594,13 @@ fn two_devices_random_soak() {
 
     let mut kept = all_contents(&da);
     kept.extend(all_contents(&db));
-    kept.extend(a.hub.files().unwrap().into_values().map(|r| r.hash));
+    kosha_core::local::Local::open(a.home())
+        .unwrap()
+        .for_each_index_row(None, |r| {
+            kept.insert(r.hash);
+            Ok(())
+        })
+        .unwrap();
     kept.extend(a.hub.versions().unwrap().into_values().map(|v| v.file.hash));
     let lost: Vec<_> = seen.iter().filter(|h| !kept.contains(*h)).collect();
     assert!(

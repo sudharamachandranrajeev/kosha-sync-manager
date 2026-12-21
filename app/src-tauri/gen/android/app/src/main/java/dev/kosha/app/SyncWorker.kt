@@ -50,7 +50,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, p
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putLong("last_pass", System.currentTimeMillis() / 1000)
             .apply()
-        return Result.success()
+        return if (out.optBoolean("reached", true)) Result.success() else Result.retry()
     }
 
     override fun onStopped() {

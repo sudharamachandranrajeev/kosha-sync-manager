@@ -3,13 +3,13 @@ resolver = "3"
 members = ["core", "cli", "app/src-tauri"]
 
 [workspace.package]
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/sudharamachandranrajeev/kosha-sync-manager"
 
 [workspace.dependencies]
-brahma-sync = { git = "https://github.com/sudharamachandranrajeev/brahma-life-suite", branch = "feat/rust-sync-client" }
+brahma-sync = { git = "https://github.com/sudharamachandranrajeev/brahma-life-suite", rev = "50be1fbff5aa76431a359670c809b42b8974b2c5" }
 rusqlite = "0.37"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

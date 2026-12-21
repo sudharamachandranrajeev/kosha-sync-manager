@@ -4,7 +4,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/status-early%20alpha-red" alt="Status: early alpha">
-    <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20Android%20(planned)-blue" alt="Platforms">
+    <img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20Android-blue" alt="Platforms">
     <img src="https://img.shields.io/badge/licence-MIT-green" alt="Licence: MIT">
   </p>
 
@@ -19,20 +19,20 @@
 
 Kosha is for people whose laptop, work computer and phone are rarely switched on at the same
 time. Each device sends its changes to one small server and picks up the others' changes from
-there. The server keeps only the list of files. The file contents are kept in Telegram, so
-storage costs nothing. Everything is encrypted on your device before it leaves.
+there. The file contents are kept in Telegram, so storage costs nothing. Everything, names
+included, is encrypted on your device before it leaves.
 
 > [!WARNING]
-> Kosha is **early alpha**. There is a desktop app for Linux and Windows and a `kosha` command.
-> The Android app and ready-made downloads are still being built, so for now you build Kosha
-> yourself. Keep another copy of anything you cannot lose.
+> Kosha is **early alpha**. Ready-made test downloads are available for Windows, Linux, and
+> Android on the Releases page. Keep another copy of anything you cannot lose.
 
 ## ✨ What it does
 
 - 🔒 **Encrypted on your device.** Telegram and the storage server only ever hold scrambled
   bytes. Neither can see your file names or contents.
-- 🗂️ **The file list never lives in Telegram.** It is kept in your Brahma account as encrypted
-  records, so losing a Telegram message can never scramble your folder.
+- 🗂️ **Every device keeps the whole file list.** Devices pass each other encrypted lists of what
+  changed, stored like your files, and your Brahma account says which list is the newest. If a
+  stored list is lost or damaged, the device that made it sends a new one.
 - 📦 **Small files packed together, big files cut up.** Thousands of small files become a few
   large packs, and files bigger than Telegram's 2 GB limit work too. A file that is saved twice
   is stored once.
@@ -231,8 +231,9 @@ flowchart LR
   end
   C -- encrypted packs --> D[teldrive on your server]
   D --> E[(Telegram)]
-  B -- encrypted file list --> F[Brahma sync server]
-  F -- file list --> G[Other devices]
+  B -- encrypted file lists --> C
+  B -- which list is newest --> F[Brahma sync server]
+  F --> G[Other devices]
   D -- packs --> G
 ```
 
@@ -242,8 +243,11 @@ flowchart LR
   comes from your Brahma account, so all your devices can read it and nobody else can.
 - Chunks are collected into packs. Each pack is uploaded once under a random name and never
   renamed, moved or overwritten.
-- The list of files, and where each one's chunks are, is stored as end-to-end encrypted
-  records in your Brahma account.
+- The list of files, and where each one's chunks are, goes into packs too, compressed and
+  encrypted. Each device publishes one full list per folder and then only what changed. Your
+  Brahma account holds small end-to-end encrypted records: where the packs are, which lists are
+  current, earlier versions, and your settings. Every device keeps the combined list in a local
+  database.
 - Each device remembers what every file looked like when it last synced. A file that changed
   only here is sent; one that changed only elsewhere comes in; one that changed on both sides
   is a clash, and both versions are kept.
@@ -263,11 +267,22 @@ Use a separate Telegram account for storage and keep a second copy of anything p
 </details>
 
 <details>
-<summary><b>Why not let Telegram or teldrive keep the file list?</b></summary>
+<summary><b>What if the file list stored in Telegram breaks?</b></summary>
 
-Tools that keep their index inside Telegram have lost people's folders when that index broke.
-Kosha keeps the list in your Brahma account instead. Your Brahma server backs it up with
-everything else.
+Every device that syncs a folder has the whole list on its own disk and publishes its own copy,
+so no single stored list is the only one. A list that cannot be read is marked as damaged and
+its device sends a new one at its next sync. Until then the other devices wait rather than
+guess; after a week without a sign of that device they carry on without it.
+
+If you have only one device and lose both it and its stored list, the backup cannot be put back
+together. Keep a second copy of anything precious.
+</details>
+
+<details>
+<summary><b>Can my computers run different versions of Kosha?</b></summary>
+
+Not across `0.1.0-alpha.7`: it stores the file list in a new way that older versions cannot
+read. Update all your computers together, and quit Kosha on one until it is updated too.
 </details>
 
 <details>
@@ -313,6 +328,7 @@ The end-to-end tests need podman or docker, Node 24+ and the Brahma sync server:
 eval "$(scripts/test-teldrive.sh up | sed 's/^/export /')"   # a throwaway teldrive on this computer
 cargo test -p kosha-core --test round_trip -- --ignored --nocapture
 cargo test -p kosha-core --test two_way -- --ignored --nocapture     # two-way sync and a random soak
+cargo test -p kosha-core --test two_laptops -- --ignored --nocapture # clashes, crashes, wrong clocks, damage
 cargo build --release && cargo test --release -p kosha-core --test kill_resume -- --ignored --nocapture
 scripts/test-teldrive.sh down
 ```

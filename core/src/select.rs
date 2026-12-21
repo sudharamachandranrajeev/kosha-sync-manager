@@ -516,12 +516,11 @@ pub fn entries(
             }
         }
     }
-    // Files only other devices have so far (the index is as of the last sync with Brahma).
+    // Files only other devices have so far (from the indexed local cache).
     if !root.is_empty() {
-        for r in k.hub.files()?.into_values() {
-            if r.root == root && r.deleted.is_none() {
-                out.entry(r.path).or_insert(r.size);
-            }
+        let local = crate::local::Local::open(k.home())?;
+        for (path, size) in local.index_live_sizes(root)? {
+            out.entry(path).or_insert(size);
         }
     }
     progress(files, bytes);

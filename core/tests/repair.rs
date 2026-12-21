@@ -66,11 +66,11 @@ fn damaged_packs_are_mended_from_an_intact_copy() {
     let sent = sync(&a);
     assert_eq!(sent.sent_new, 3, "{sent:?}");
     assert!(
-        a.hub
-            .files()
+        kosha_core::local::Local::open(a.home())
             .unwrap()
-            .values()
-            .any(|r| r.path == "big.bin" && r.manifest.is_some()),
+            .index_row(&root, "big.bin")
+            .unwrap()
+            .is_some_and(|r| r.manifest.is_some()),
         "the big file should use a chunk list"
     );
     assert!(a.damaged_files().unwrap().is_empty());

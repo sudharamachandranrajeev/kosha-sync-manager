@@ -4,6 +4,56 @@ All notable changes to Kosha. Versions with `alpha` or `beta` are test versions.
 
 ## [Unreleased]
 
+## [0.1.0-alpha.7] - 2026-12-21
+
+Test version: built for 1.5 million files and 500 GB folders, and for two laptops that change
+the same folder.
+
+> **Update all your computers together.** Older versions cannot read the new file lists. Quit
+> Kosha on each computer until it has this version.
+
+### Changed
+
+- **New file list:** Instead of one Brahma record per file, each device publishes an encrypted,
+  compressed list of its files (a full list, then only the changes), stored in packs like the
+  files themselves. A small record in Brahma says which lists are current, and every device keeps
+  the combined list in a local database. Tested with 1,500,000 made-up files: the full list is
+  86 MiB, a second computer took it in within about two minutes on a busy PC, and a change to one
+  file adds about 170 bytes.
+- **Parallel part uploads & faster skip matching:** 16 MiB pack parts upload up to 4 concurrently,
+  `skip` pattern matching uses a zero-allocation fast path and linear-time globber, and the folder
+  preview counter now handles up to 2,000,000 files (skipping `.kosha-trash`).
+- **Backup-only deletions:** Deleting build output (such as `cargo clean` in `target/`) moves files
+  to 30-day trash without asking, and another computer no longer uploads them again. Many other
+  files gone at once from a backup-only part are held until you say so.
+
+### Fixed
+
+- **Two laptops, one folder:** an edit is no longer lost when both change a file, whatever their
+  clocks say, when a sync is cut short, when the other laptop publishes during a long upload, or
+  after signing out and in again. Both versions are kept. A file edited while a sync runs is
+  looked at again straight after it.
+- A stored pack or file list that is damaged or missing is noticed, and sent again by a device
+  that still has it. It no longer stops the other devices for ever.
+- An error of this computer's disk while a pack is being stored stops the sync. Before, other
+  files in that pack could be listed as backed up although they were not.
+- One file or folder that cannot be read no longer holds back every deletion, only those inside it.
+- A storage server that is in trouble, or a key that was withdrawn, no longer makes intact packs
+  count as damaged.
+- A folder that is suddenly empty is treated as a missing disk, not as a wish to delete
+  everything.
+- A rename that only changes capitals reaches Windows without leaving copies behind.
+- **Security:** Remote `teldrive` servers now require `https://`; hardened path validation against
+  Windows backslash traversal, reserved names, and symlink escapes; capped HTTP download and zstd
+  decompression sizes; locked Unix DB permissions to `0700`/`0600`; disabled Android Auto Backup
+  (`android:allowBackup="false"`); restricted Android `ShareActivity` to `content://` URIs; added
+  ProGuard `-keep` rules for JNI callbacks; pinned `brahma-sync` to an exact commit revision and
+  added `--locked` + `npm audit` to CI.
+- **Sync & UI reliability:** Trash runs before receive (fixing file-to-folder swaps and Windows
+  case-only renames on the first sync); added Windows `\\?\` long-path handling; removed mid-sync
+  pull race and duplicate version-row explosion; capped resumed pack retries; surfaced Linux
+  `inotify` watch-limit warnings; fixed `Home` success notice styling and made `status` async.
+
 ## [0.1.0-alpha.6] - 2026-12-16
 
 Test version: back up everything, sync what each computer needs.

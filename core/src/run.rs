@@ -5,7 +5,7 @@
 //! the watcher missed something. Once a day it cleans up; once a week it checks a sample of
 //! packs on the storage server.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -14,13 +14,20 @@ use std::time::{Duration, Instant};
 use notify::{RecursiveMode, Watcher};
 
 use crate::engine::{
-    CleanReport, Event, Kosha, SyncOptions, SyncReport, TRASH, VerifyOptions, VerifyReport,
+    CleanReport, Event, Kosha, OnDisk, SyncOptions, SyncReport, TMP_PREFIX, TRASH, VerifyOptions,
+    VerifyReport, rel_path,
 };
-use crate::hub::Conditions;
+use crate::hub::{Conditions, FolderRow, Mode};
 use crate::local::Local;
 use crate::{Error, Result, now_secs};
 
 const DAY: u64 = 24 * 3600;
+/// A folder that never goes quiet (a program keeps writing a log in it) is synced anyway after
+/// this long.
+const LONGEST_QUIET: Duration = Duration::from_secs(60);
+/// A folder that could not be synced, or not completely, is tried again after these.
+const RETRY_FAILED: Duration = Duration::from_secs(60);
+const RETRY_PARTS: Duration = Duration::from_secs(5 * 60);
 /// Packs read back by the weekly check.
 const CHECK_SAMPLE: usize = 8;
 
@@ -74,7 +81,7 @@ pub struct RunOptions {
 impl Default for RunOptions {
     fn default() -> Self {
         RunOptions {
-            poll: Duration::from_secs(120),
+            poll: Duration::from_secs(30),
             quiet: Duration::from_secs(3),
             rescan: Duration::from_secs(30 * 60),
             pause_on_battery: false,
@@ -84,20 +91,26 @@ impl Default for RunOptions {
     }
 }
 
-/// A change the watcher reported that a sync should look at (not Kosha's own trash or
-/// temporary files).
-fn interesting(dir: &Path, path: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(dir) else {
-        return false;
-    };
-    let mut parts = rel.components();
-    if parts.next().is_some_and(|c| c.as_os_str() == TRASH) {
-        return false;
-    }
-    !path
+/// The folder a change the watcher reported belongs to, and the path inside it, if a sync
+/// should look at it: not Kosha's own trash or temporary files, nor a part that is off.
+fn interesting<'a>(folders: &'a [FolderRow], path: &Path) -> Option<(&'a FolderRow, String)> {
+    let f = folders.iter().find(|f| path.starts_with(&f.path))?;
+    let rel = rel_path(Path::new(&f.path), path)?;
+    let trash = rel == TRASH || rel.starts_with(&format!("{TRASH}/"));
+    let temporary = path
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with(".kosha-tmp-"))
+        .is_some_and(|n| n.starts_with(TMP_PREFIX));
+    (!trash && !temporary && f.mode_for(&rel) != Mode::Off).then_some((f, rel))
+}
+
+/// How syncing one folder went.
+enum Outcome {
+    Done,
+    /// Some files could not be received.
+    Partly,
+    Failed,
+    Stopped,
 }
 
 impl Kosha {
@@ -167,6 +180,9 @@ impl Kosha {
         let mut last_full: Option<Instant> = None;
         let mut paused: Option<String> = None;
         let mut now = opts.now;
+        // The folders as last looked at, to notice when another device changes their settings.
+        let mut known: Vec<FolderRow> = Vec::new();
+        let mut retry: HashMap<String, Instant> = HashMap::new();
 
         while !stop.load(Ordering::Relaxed) {
             let why = if std::mem::take(&mut now) {
@@ -209,22 +225,48 @@ impl Kosha {
             }
             watched.retain(|p| want.contains(p));
             for p in &want {
-                if !watched.contains(p)
-                    && p.is_dir()
-                    && watcher.watch(p, RecursiveMode::Recursive).is_ok()
-                {
-                    watched.push(p.clone());
-                    dirty.insert(String::new()); // first look at a newly watched folder
+                if !watched.contains(p) && p.is_dir() {
+                    match watcher.watch(p, RecursiveMode::Recursive) {
+                        Ok(()) => {
+                            watched.push(p.clone());
+                            dirty.insert(String::new()); // first look at a newly watched folder
+                        }
+                        Err(e) => {
+                            let root = folders
+                                .iter()
+                                .find(|f| Path::new(&f.path) == p.as_path())
+                                .map_or("", |f| f.root.as_str());
+                            let err = crate::Error::Message(format!(
+                                "live watching unavailable ({e}); Kosha will still sync on schedule"
+                            ));
+                            on(RunEvent::Failed { root, error: &err });
+                            // Avoid repeating the same error every loop tick.
+                            watched.push(p.clone());
+                        }
+                    }
                 }
             }
 
             // Did another device change something?
             if last_poll.is_none_or(|t| t.elapsed() >= opts.poll) {
                 last_poll = Some(Instant::now());
-                if self.poll(on).is_some_and(|n| n > 0) {
-                    dirty.insert(String::new());
-                }
+                self.poll(on);
             }
+            // Not only right after asking: a sync of one folder hears about the others too.
+            // Most rows that arrive (a long upload elsewhere) are no reason to scan everything.
+            let mut behind = self.behind().unwrap_or_default();
+            behind.retain(|r| !retry.contains_key(r));
+            dirty.extend(behind);
+            let due = |t: &Instant| *t <= Instant::now();
+            dirty.extend(retry.iter().filter(|(_, t)| due(t)).map(|(r, _)| r.clone()));
+            dirty.extend(
+                folders
+                    .iter()
+                    .filter(|f| !known.contains(f))
+                    .map(|f| f.root.clone()),
+            );
+            known.clone_from(&folders);
+            let began = Instant::now();
             let full = dirty.contains("") || last_full.is_none_or(|t| t.elapsed() >= opts.rescan);
             if full {
                 last_full = Some(Instant::now());
@@ -243,26 +285,43 @@ impl Kosha {
                     waiting.push(f.root.clone()); // still to do once it may
                     continue;
                 }
-                if !self.sync_folder(f, stop, on) {
-                    break;
+                let looked = Instant::now();
+                let again = match self.sync_folder(f, stop, on) {
+                    Outcome::Stopped => break,
+                    Outcome::Done => None,
+                    Outcome::Partly => Some(RETRY_PARTS),
+                    Outcome::Failed => Some(RETRY_FAILED),
+                };
+                retry.remove(&f.root);
+                if let Some(wait) = again {
+                    let wait = wait.max(looked.elapsed() * 4);
+                    retry.insert(f.root.clone(), Instant::now() + wait);
                 }
             }
             dirty.clear();
+            // What the sync itself just wrote is not news, but what was edited meanwhile is.
+            let meanwhile: HashSet<PathBuf> = rx.try_iter().flatten().collect();
+            dirty.extend(self.edited(&folders, &meanwhile));
+            let edits = !dirty.is_empty();
             dirty.extend(waiting);
-            // What the sync itself just wrote is not news.
-            while rx.try_recv().is_ok() {}
 
             self.jobs(on);
+            // Looking through a huge folder takes a while: rest between looks in proportion.
+            let took = began.elapsed();
+            let quiet = opts.quiet.max(took / 2);
+            let longest = LONGEST_QUIET.max(took * 2);
 
             // Wait for a change, a poll, or a stop.
             let deadline = Instant::now()
                 + opts
                     .poll
-                    .saturating_sub(last_poll.map_or(opts.poll, |t| t.elapsed()));
-            let mut quiet_until: Option<Instant> = None;
+                    .saturating_sub(last_poll.map_or(opts.poll, |t| t.elapsed()))
+                    .max(took / 2);
+            let mut quiet_until: Option<Instant> = edits.then(|| Instant::now() + quiet);
+            let sync_by = Instant::now() + longest;
             while !stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
-                if quiet_until.is_some_and(|t| now >= t)
+                if quiet_until.is_some_and(|t| now >= t.min(sync_by))
                     || (quiet_until.is_none() && now >= deadline)
                 {
                     break;
@@ -273,11 +332,9 @@ impl Kosha {
                     .min(Duration::from_secs(1));
                 if let Ok(paths) = rx.recv_timeout(wait) {
                     for path in paths {
-                        if let Some(f) = folders.iter().find(|f| path.starts_with(&f.path))
-                            && interesting(Path::new(&f.path), &path)
-                        {
+                        if let Some((f, _)) = interesting(&folders, &path) {
                             dirty.insert(f.root.clone());
-                            quiet_until = Some(Instant::now() + opts.quiet);
+                            quiet_until = Some(Instant::now() + quiet);
                         }
                     }
                 }
@@ -311,7 +368,9 @@ impl Kosha {
                         on(RunEvent::Waiting { root: &f.root, why });
                         continue;
                     }
-                    if stop.load(Ordering::Relaxed) || !self.sync_folder(f, stop, on) {
+                    if stop.load(Ordering::Relaxed)
+                        || matches!(self.sync_folder(f, stop, on), Outcome::Stopped)
+                    {
                         return true;
                     }
                 }
@@ -325,17 +384,47 @@ impl Kosha {
         true
     }
 
+    /// Folders with a file among `paths` that is not as this device last synced it.
+    fn edited(&self, folders: &[FolderRow], paths: &HashSet<PathBuf>) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let Ok(local) = Local::open(self.home()) else {
+            return out;
+        };
+        for path in paths {
+            let Some((f, rel)) = interesting(folders, path) else {
+                continue;
+            };
+            if out.contains(&f.root) {
+                continue;
+            }
+            let base = local.baseline(&f.root, &rel).ok().flatten();
+            let holds = || local.has_baselines_under(&f.root, &rel).unwrap_or(true);
+            // A folder moved in or away is reported by itself, without the files in it.
+            let differs = if path.is_dir() {
+                !holds()
+            } else {
+                !OnDisk::matches(path, base.as_ref()) || (!path.exists() && holds())
+            };
+            if differs {
+                out.insert(f.root.clone());
+            }
+        }
+        out
+    }
+
     /// Ask the server what other devices changed. Returns how many rows came in, or `None` if
     /// it could not be reached (reported as a failure).
     fn poll(&self, on: &mut dyn FnMut(RunEvent)) -> Option<usize> {
         match self.hub.sync() {
             Ok(n) => {
                 self.reached_server();
-                if let Err(e) = self.announce() {
-                    on(RunEvent::Failed {
-                        root: "",
-                        error: &e,
-                    });
+                for r in [self.announce(), self.mend_lists()] {
+                    if let Err(e) = r {
+                        on(RunEvent::Failed {
+                            root: "",
+                            error: &e,
+                        });
+                    }
                 }
                 Some(n)
             }
@@ -349,13 +438,13 @@ impl Kosha {
         }
     }
 
-    /// Sync one folder and report it. Returns false if `stop` interrupted it.
+    /// Sync one folder and report it.
     fn sync_folder(
         &self,
         f: &crate::hub::FolderRow,
         stop: &AtomicBool,
         on: &mut dyn FnMut(RunEvent),
-    ) -> bool {
+    ) -> Outcome {
         on(RunEvent::Syncing { root: &f.root });
         match self.sync(f, SyncOptions::default(), &mut |e| {
             let moving = match *e {
@@ -380,15 +469,19 @@ impl Kosha {
                     root: &f.root,
                     report: &r,
                 });
-                true
+                if r.failed.is_empty() {
+                    Outcome::Done
+                } else {
+                    Outcome::Partly
+                }
             }
-            Err(Error::Stopped) => false,
+            Err(Error::Stopped) => Outcome::Stopped,
             Err(e) => {
                 on(RunEvent::Failed {
                     root: &f.root,
                     error: &e,
                 });
-                true
+                Outcome::Failed
             }
         }
     }
@@ -412,10 +505,14 @@ impl Kosha {
                     let _ = local.set("clean", &now_secs().to_string());
                     on(RunEvent::Cleaned(&r));
                 }
-                Err(e) => on(RunEvent::Failed {
-                    root: "",
-                    error: &e,
-                }),
+                Err(e) => {
+                    // Again in an hour, not at every turn.
+                    let _ = local.set("clean", &(now_secs() - DAY + 3600).to_string());
+                    on(RunEvent::Failed {
+                        root: "",
+                        error: &e,
+                    });
+                }
             }
         }
         if due("check", 7 * DAY) {
@@ -430,10 +527,13 @@ impl Kosha {
                     let _ = local.set("check", &now_secs().to_string());
                     on(RunEvent::Checked(&r));
                 }
-                Err(e) => on(RunEvent::Failed {
-                    root: "",
-                    error: &e,
-                }),
+                Err(e) => {
+                    let _ = local.set("check", &(now_secs() - 7 * DAY + 3600).to_string());
+                    on(RunEvent::Failed {
+                        root: "",
+                        error: &e,
+                    });
+                }
             }
         }
     }

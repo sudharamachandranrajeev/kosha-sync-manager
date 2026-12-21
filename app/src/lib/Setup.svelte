@@ -210,7 +210,7 @@
           </div>
         {:else if qr.state === 'scan'}
           <p>In Telegram on your phone: Settings → Devices → Link Desktop Device, then scan this.</p>
-          <div class="qr">{@html qr.svg}</div>
+          <div class="qr">{#if qr.svg}<img src={`data:image/svg+xml;utf8,${encodeURIComponent(qr.svg)}`} alt="Telegram QR code" />{/if}</div>
           <button onclick={() => (clearTimeout(timer), (qr = null))}>Cancel</button>
         {:else if qr.state === 'password'}
           <p>Your Telegram account has a cloud password. Type it to finish.</p>

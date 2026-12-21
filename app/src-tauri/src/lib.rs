@@ -371,7 +371,8 @@ fn restart(app: &AppHandle, now: bool) {
         let h = std::thread::spawn(move || {
             let r = k.run(&stop2, opts, &mut |e| on_event(&app2, e));
             if let Err(e) = r {
-                app2.state::<Shared>().live.lock().unwrap().fail("", e.to_string(), false);
+                let offline = e.is_offline();
+                app2.state::<Shared>().live.lock().unwrap_or_else(|p| p.into_inner()).fail("", e.to_string(), offline);
             }
             publish(&app2);
         });
@@ -492,11 +493,10 @@ fn inside(f: &FolderRow, rel: &str) -> Res<PathBuf> {
 /// `rel` inside `base`, or an error if it would lead out of it.
 fn under(base: &Path, rel: &str) -> Res<PathBuf> {
     let rel = rel.trim_matches('/');
-    // `:` would let a Windows drive prefix (`C:x`) replace the folder in `join`.
-    if rel.split(['/', '\\']).any(|c| c == "..") || rel.contains(':') || Path::new(rel).is_absolute() {
-        return Err("that is not a path inside the folder".into());
+    if rel.is_empty() {
+        return Ok(base.to_path_buf());
     }
-    Ok(if rel.is_empty() { base.to_path_buf() } else { base.join(rel) })
+    kosha_core::engine::safe_join(base, rel).ok_or_else(|| "that is not a path inside the folder".into())
 }
 
 fn my_folder(k: &Kosha, root: &str) -> Res<FolderRow> {
@@ -506,8 +506,8 @@ fn my_folder(k: &Kosha, root: &str) -> Res<FolderRow> {
 // ---- Commands: status and account ----
 
 #[tauri::command]
-fn status(s: St) -> Overview {
-    overview(&s)
+async fn status(s: St<'_>) -> Res<Overview> {
+    blocking(|| Ok(overview(&s)))
 }
 
 #[tauri::command]
@@ -537,7 +537,10 @@ async fn unlock(app: AppHandle, s: St<'_>, key: String) -> Res<()> {
 async fn sign_out(app: AppHandle, s: St<'_>) -> Res<()> {
     blocking(|| {
         stop_loop(&s);
-        s.kosha.hub.sign_out().map_err(msg)?;
+        if let Err(e) = s.kosha.hub.sign_out() {
+            restart(&app, false); // Still signed in, so go on syncing.
+            return Err(msg(e));
+        }
         *s.live.lock().unwrap() = Live::default();
         publish(&app);
         Ok(())
@@ -902,14 +905,16 @@ async fn preview(s: St<'_>, root: String, rel: String) -> Res<Preview> {
     })
 }
 
-/// Files and bytes under `dir`, stopping at 200,000 files.
+/// Files and bytes under `dir`, stopping at 2,000,000 files (above the 1.5M target).
 fn count(dir: &Path) -> Preview {
     let mut p = Preview { files: 0, bytes: 0, more: false };
-    for e in walkdir::WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for e in
+        walkdir::WalkDir::new(dir).into_iter().filter_entry(|e| e.file_name() != ".kosha-trash").filter_map(|e| e.ok())
+    {
         if e.file_type().is_file() {
             p.files += 1;
             p.bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
-            if p.files >= 200_000 {
+            if p.files >= 2_000_000 {
                 p.more = true;
                 break;
             }
@@ -1098,7 +1103,7 @@ async fn restore_version(app: AppHandle, s: St<'_>, root: String, path: String, 
         let path = path.trim_matches('/').to_string();
         let v = s.kosha.history(&root, &path).map_err(msg)?;
         let row = v.get(n).ok_or("there is no such version")?;
-        let at = Path::new(&f.path).join(&path);
+        let at = inside(&f, &path)?;
         let stem = at.file_stem().and_then(|s| s.to_str()).unwrap_or("file").to_string();
         let ext = at.extension().and_then(|s| s.to_str()).map(|e| format!(".{e}")).unwrap_or_default();
         let to = (1..)
@@ -1196,6 +1201,7 @@ struct KeepView {
 #[tauri::command]
 async fn keep(app: AppHandle, s: St<'_>, root: String, path: String) -> Res<KeepView> {
     blocking(|| {
+        kosha_core::engine::check_root(&root).map_err(msg)?;
         let to = under(&under(&keep_dir(&app)?, &root)?, &path)?;
         let r = s.kosha.fetch(&root, &path, &to).map_err(msg)?;
         Ok(KeepView { r, place: to.to_string_lossy().into_owned() })
@@ -1577,8 +1583,17 @@ mod tests {
         };
         assert_eq!(inside(&f, "").unwrap(), PathBuf::from("/home/user/Docs"));
         assert_eq!(inside(&f, "/a/b/").unwrap(), PathBuf::from("/home/user/Docs/a/b"));
-        for bad in ["..", "a/../../x", "a\\..\\x", "C:x", "C:\\Windows"] {
+        for bad in ["..", "a/../../x", "a\\..\\x", "\\Windows\\evil", "C:x", "C:\\Windows"] {
             assert!(inside(&f, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn app_identifier_is_unique_and_valid() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let id = conf["identifier"].as_str().expect("identifier present");
+        assert_eq!(id, "dev.kosha.app");
+        assert!(id.split('.').count() >= 3);
     }
 }

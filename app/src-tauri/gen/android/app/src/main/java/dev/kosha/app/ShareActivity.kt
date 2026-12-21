@@ -79,6 +79,9 @@ class ShareActivity : Activity() {
 
     /** The original bytes, location included, when Android allows it. */
     private fun open(uri: Uri): InputStream? {
+        if (uri.scheme != "content") {
+            return null
+        }
         if (uri.authority == MediaStore.AUTHORITY &&
             checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) == PackageManager.PERMISSION_GRANTED
         ) {

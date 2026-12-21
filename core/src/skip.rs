@@ -73,6 +73,13 @@ fn matches_one(pattern: &str, path: &str) -> bool {
 }
 
 fn depth_one(pattern: &str, names: &[&str]) -> Option<usize> {
+    // Fast path for plain segment names like `node_modules`, `target`, `.venv`: zero allocations.
+    if !pattern.contains(['/', '*', '?']) {
+        if pattern.is_empty() {
+            return None;
+        }
+        return names.iter().position(|n| *n == pattern).map(|i| i + 1);
+    }
     let parts: Vec<&str> = pattern.split('/').filter(|n| !n.is_empty()).collect();
     if parts.is_empty() {
         return None;
@@ -106,15 +113,30 @@ fn run(parts: &[&str], names: &[&str]) -> Option<usize> {
     }
 }
 
-/// `*` and `?` inside one name.
+/// Linear-time `*` and `?` matcher inside one name (no exponential backtracking).
 fn glob(p: &[u8], n: &[u8]) -> bool {
-    match (p.first(), n.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob(&p[1..], n) || (!n.is_empty() && glob(p, &n[1..])),
-        (Some(b'?'), Some(_)) => glob(&p[1..], &n[1..]),
-        (Some(a), Some(b)) if a == b => glob(&p[1..], &n[1..]),
-        _ => false,
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let (mut star_pi, mut star_ni) = (None, 0usize);
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ni = ni;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ni += 1;
+            ni = star_ni;
+        } else {
+            return false;
+        }
     }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Why Windows cannot hold a file at `path`, if it cannot.
