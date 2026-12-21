@@ -91,10 +91,11 @@ fn has(dir: &Path, contents: &[u8]) -> bool {
     files(dir).iter().any(|(_, x)| *x == h)
 }
 
-/// Remote ids of packs the storage server refuses to give out.
+/// Remote ids of packs the storage server refuses to give out. After `cut:`, those it begins to
+/// give out and then breaks off. `whole`: every pack, but not a small part of one.
 type Refused = Arc<Mutex<Vec<String>>>;
 
-/// Stands in front of the storage server at `to`, and answers 500 for the contents of `refused`.
+/// Stands in front of the storage server at `to`, and keeps back the contents of `refused`.
 fn refusing(to: &str, refused: Refused) -> String {
     let to = to
         .trim_start_matches("http://")
@@ -121,10 +122,21 @@ fn relay(mut conn: TcpStream, to: &str, refused: &Refused) -> Option<()> {
     }
     let head = String::from_utf8(head).ok()?;
     let what = head.lines().next()?;
-    let no = refused.lock().unwrap().iter().any(|id| what.contains(id));
-    if no && what.starts_with("GET") && what.contains("/content") {
-        let answer = "HTTP/1.1 500 Internal Server Error\r\nretry-after: 0\r\n\
-                      content-length: 0\r\nconnection: close\r\n\r\n";
+    let small = head.to_ascii_lowercase().contains("\r\nrange:");
+    let why = refused.lock().unwrap().iter().find_map(|r| {
+        let id = r.trim_start_matches("cut:");
+        (what.contains(id) || r == "whole" && !small).then(|| r.clone())
+    });
+    if let Some(why) = why
+        && what.starts_with("GET")
+        && what.contains("/content")
+    {
+        let answer = if why.starts_with("cut:") {
+            "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\nbroken off"
+        } else {
+            "HTTP/1.1 500 Internal Server Error\r\nretry-after: 0\r\n\
+             content-length: 0\r\nconnection: close\r\n\r\n"
+        };
         return conn.write_all(answer.as_bytes()).ok();
     }
     let mut up = TcpStream::connect(to).ok()?;
@@ -733,8 +745,19 @@ fn what_cannot_be_read_holds_back_only_itself() {
 #[test]
 #[ignore]
 fn one_refused_pack_does_not_stop_the_rest() {
+    one_bad_pack("refused", "");
+}
+
+/// The same when it begins to send that pack and breaks off, every time.
+#[test]
+#[ignore]
+fn one_pack_that_breaks_off_does_not_stop_the_rest() {
+    one_bad_pack("cut", "cut:");
+}
+
+fn one_bad_pack(tag: &str, how: &str) {
     let refused = Refused::default();
-    let p = pair_with("refused", |url| refusing(&url, refused.clone()));
+    let p = pair_with(tag, |url| refusing(&url, refused.clone()));
     for i in 1..=6 {
         write(&p.da, &format!("a{i}.txt"), format!("small {i}").as_bytes());
     }
@@ -744,7 +767,7 @@ fn one_refused_pack_does_not_stop_the_rest() {
     let first = pack_of(&p.a, "a1.txt");
     assert_ne!(first, pack_of(&p.a, "z.txt"));
     let remote = p.a.hub.packs().unwrap()[&first].remote.clone();
-    refused.lock().unwrap().push(remote);
+    refused.lock().unwrap().push(format!("{how}{remote}"));
 
     let fb = p.b.my_folders().unwrap().remove(0);
     let r =
@@ -789,4 +812,26 @@ fn a_lost_conflict_version_is_reported_once() {
     sync(&p.a); // Sends a.txt again.
     sync(&p.b); // Nothing left to complain about.
     assert!(p.db.join("a.txt").exists());
+}
+
+/// A storage server in trouble gives out small parts but no whole pack. That says nothing about
+/// the packs: none is marked as lost, and all arrives once the server is well.
+#[test]
+#[ignore]
+fn a_server_in_trouble_does_not_make_packs_look_lost() {
+    let refused = Refused::default();
+    let p = pair_with("trouble", |url| refusing(&url, refused.clone()));
+    write(&p.da, "a.txt", b"first pack");
+    write(&p.da, "b.bin", &noise(66 << 20, 13));
+    write(&p.da, "z.txt", b"second pack");
+    sync(&p.a);
+    refused.lock().unwrap().push("whole".into());
+    let fb = p.b.my_folders().unwrap().remove(0);
+    let r = p.b.sync(&fb, SyncOptions::default(), &mut |_| true);
+    assert!(r.is_err(), "{r:?}");
+    refused.lock().unwrap().clear();
+    sync(&p.b);
+    assert_eq!(files(&p.da), files(&p.db));
+    let packs = p.b.hub.packs().unwrap();
+    assert!(packs.len() > 1 && packs.values().all(|p| p.bad.is_none()));
 }

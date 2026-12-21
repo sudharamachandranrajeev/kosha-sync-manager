@@ -549,7 +549,7 @@ impl Teldrive {
                 last.unwrap_or_default()
             )));
         }
-        Err(Error::Network(format!(
+        Err(Error::BrokenOff(format!(
             "download of {id}: {}",
             last.unwrap_or_default()
         )))

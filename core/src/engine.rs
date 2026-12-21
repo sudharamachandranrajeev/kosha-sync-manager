@@ -407,14 +407,20 @@ fn is_lost(td: &Teldrive, packs: &HashMap<String, PackRow>, id: &str, p: &PackRo
     match td.read_all(&p.remote, p.size) {
         Ok(b) => Ok(blake3::hash(&b).to_hex().as_str() != p.hash),
         Err(e) if matches!(e.status(), Some(404 | 410)) => Ok(true),
-        // The server cannot give out this one. That is the pack's fault if it gives out others.
-        Err(e) if e.is_damage() || e.status() == Some(500) => {
-            let others = packs
+        // The server cannot give out this one. That is the pack's fault only if it gives out
+        // others like it: a server in trouble may still manage a few bytes.
+        Err(e) if blames_pack(&e) => {
+            let mut others: Vec<&PackRow> = packs
                 .iter()
-                .filter(|(o, q)| *o != id && q.bad.is_none() && q.size > 0 && !q.remote.is_empty());
-            for (_, q) in others.take(3) {
-                if td.read_range(&q.remote, 0, 1).is_ok() {
-                    return Ok(true);
+                .filter(|(o, q)| *o != id && q.bad.is_none() && q.size > 0 && !q.remote.is_empty())
+                .map(|(_, q)| q)
+                .collect();
+            others.sort_by_key(|q| std::cmp::Reverse(q.size));
+            for q in others.into_iter().take(3) {
+                match td.read_all(&q.remote, q.size) {
+                    Ok(b) if blake3::hash(&b).to_hex().as_str() == q.hash => return Ok(true),
+                    Err(o) if o.is_offline() => break,
+                    _ => {}
                 }
             }
             Err(e)
@@ -425,7 +431,7 @@ fn is_lost(td: &Teldrive, packs: &HashMap<String, PackRow>, id: &str, p: &PackRo
 
 /// Whether an error may be the fault of the pack that was read.
 fn blames_pack(e: &Error) -> bool {
-    e.is_damage() || e.status() == Some(500)
+    e.is_damage() || matches!(e.status(), Some(500 | 502..=504)) || matches!(e, Error::BrokenOff(_))
 }
 
 impl Kosha {
@@ -716,7 +722,16 @@ impl Kosha {
                 if let Ok(cs) = snap_chunks(&keys, &mut fetch, &snap) {
                     ids.extend(pack_ids(cs.iter()));
                 }
-                self.mark_damaged(&td, ids)?;
+                self.mark_damaged(&td, ids.iter().cloned())?;
+                if !e.is_damage() {
+                    let packs = self.hub.packs()?;
+                    if ids
+                        .iter()
+                        .all(|id| packs.get(id).is_some_and(|p| p.bad.is_none()))
+                    {
+                        return Err(e); // It can be read again by now.
+                    }
+                }
                 // Counted from when this device first ran into it: the other one may be in use
                 // every day and still never send this list again.
                 let key = format!("unread:{}", snap.hash);
@@ -1274,6 +1289,7 @@ impl Kosha {
                         let mode = folder.mode_for(p);
                         r.deleted.is_none()
                             && mode.sends()
+                            && mode != Mode::Upload
                             && mode.receives() == synced
                             && (synced || !crate::skip::matches(&made, p))
                     })
@@ -1871,7 +1887,7 @@ impl Kosha {
             Ok(())
         });
         local.keep_list_packs(&fetch.lists)?;
-        Ok((out, looked.is_ok()))
+        Ok((out, looked.is_ok() && !fetch.unsure))
     }
 
     /// Whether a file uses a damaged pack.
@@ -1892,7 +1908,10 @@ impl Kosha {
         match listed_packs(keys, fetch, local, r, m) {
             Ok(ps) => Ok(ps.iter().any(|p| bad.contains(p.as_str()))),
             Err(e) if self.lost_pack(fetch, &e)? => Ok(true),
-            Err(e) if blames_pack(&e) => Ok(false),
+            Err(e) if blames_pack(&e) => {
+                fetch.unsure |= !e.is_damage();
+                Ok(false)
+            }
             Err(e) => Err(e),
         }
     }
@@ -2280,7 +2299,8 @@ impl Kosha {
         // first mark the pack (devices stop reusing it once they see the mark), and only on a
         // clean-up at least DROP_GRACE later remove it, if it is still unused.
         let mut gone = Vec::new();
-        for (id, p) in &packs {
+        // As they are now: some may just have been found damaged.
+        for (id, p) in &self.hub.packs()? {
             match (used.contains(id), p.dropped) {
                 (true, Some(_)) => {
                     let row = PackRow {
@@ -2758,6 +2778,8 @@ struct Fetcher<'a> {
     judged: HashMap<String, bool>,
     /// Chunk lists read, by id: the packs with the contents. To be kept in the local database.
     lists: HashMap<String, Vec<String>>,
+    /// A chunk list could not be read, although its pack is fine.
+    unsure: bool,
 }
 
 impl<'a> Fetcher<'a> {
@@ -2775,6 +2797,7 @@ impl<'a> Fetcher<'a> {
             at: String::new(),
             judged: HashMap::new(),
             lists: HashMap::new(),
+            unsure: false,
         }
     }
 

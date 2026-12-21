@@ -636,11 +636,21 @@ impl Hub {
         // A device never asks the server for its own rows, so after forgetting them it would miss
         // them for good, and take older versions from elsewhere for newer. Under a new name it
         // gets everything back.
-        // The name first: with the old one and nothing in the store, it would never get them.
-        self.with_store(|s| {
-            s.set_local_setting("device.id", &crate::random_id())
-                .map_err(err)?;
-            s.reset().map_err(err)
+        // Both at once: a new name with the old counters would send lists that nobody reads, and
+        // the old name with nothing in the store would never get its own rows back.
+        self.with_store(|_| {
+            let mut conn = rusqlite::Connection::open(self.dir.join("brahma.db"))?;
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM brahma_rows; DELETE FROM brahma_outbox; DELETE FROM brahma_cursors;
+                 DELETE FROM brahma_local WHERE key <> 'tables.read';",
+            )?;
+            tx.execute(
+                "INSERT INTO brahma_local (key, value) VALUES ('device.id', ?)",
+                [crate::random_id()],
+            )?;
+            Ok(tx.commit()?)
         })?;
         self.acct().sign_out().map_err(err)
     }

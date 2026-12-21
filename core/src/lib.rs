@@ -43,6 +43,10 @@ pub enum Error {
     },
     #[error("storage server: {0}")]
     Network(String),
+    /// The server began to answer and broke off, again and again: a bad connection, or something
+    /// wrong with just what was asked for.
+    #[error("storage server: {0}")]
+    BrokenOff(String),
     /// Bytes that do not match their hash, or an index that points nowhere.
     #[error("integrity: {0}")]
     Integrity(String),
@@ -71,7 +75,7 @@ impl Error {
     /// server is down. Worth waiting out, unlike an error the server answered with.
     pub fn is_offline(&self) -> bool {
         match self {
-            Error::Network(_) => true,
+            Error::Network(_) | Error::BrokenOff(_) => true,
             // A proxy in front of a storage server that is down.
             Error::Remote { status, .. } => matches!(status, 502..=504),
             // brahma-sync reports every failed request with this one message.
