@@ -1583,9 +1583,11 @@ mod tests {
         };
         assert_eq!(inside(&f, "").unwrap(), PathBuf::from("/home/user/Docs"));
         assert_eq!(inside(&f, "/a/b/").unwrap(), PathBuf::from("/home/user/Docs/a/b"));
-        for bad in ["..", "a/../../x", "a\\..\\x", "\\Windows\\evil", "C:x", "C:\\Windows"] {
+        for bad in ["..", "a/../../x", "a\\..\\x", "\\Windows\\evil", "C:\\Windows"] {
             assert!(inside(&f, bad).is_err(), "{bad}");
         }
+        // Another drive on Windows, a plain file name on Linux.
+        assert_eq!(inside(&f, "C:x").is_err(), cfg!(windows));
     }
 
     #[test]
