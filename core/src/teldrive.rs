@@ -18,6 +18,9 @@ use serde_json::json;
 
 use crate::{Error, Result};
 
+/// How much is asked for at a time when a whole pack does not get through.
+pub(crate) const PIECE: u64 = 4 << 20;
+
 const TRIES: u32 = 8;
 /// Parts of 16 MiB: a resumed upload repeats at most this much.
 const PART: u64 = 16 << 20;
@@ -509,26 +512,62 @@ impl Teldrive {
             return Ok(Vec::new());
         }
         let range = format!("bytes={}-{}", offset, offset + len - 1);
-        self.read(id, Some(&range), len)
+        self.read(id, Some(&range), len, 3)
     }
 
+    /// All `len` bytes of file `id`: at once, or if that does not work, piece by piece. A slow
+    /// connection may never get through a whole pack in one go.
     pub fn read_all(&self, id: &str, len: u64) -> Result<Vec<u8>> {
-        self.read(id, None, len)
+        match self.read_whole(id, len) {
+            Err(e)
+                if e.is_damage()
+                    || matches!(e, Error::BrokenOff(_))
+                    || matches!(e.status(), Some(500 | 502..=504)) =>
+            {
+                self.read_pieces(id, len).map_err(|(_, e)| e)
+            }
+            r => r,
+        }
     }
 
-    fn read(&self, id: &str, range: Option<&str>, len: u64) -> Result<Vec<u8>> {
+    /// All `len` bytes of file `id` at once, with a single attempt at the download.
+    pub fn read_whole(&self, id: &str, len: u64) -> Result<Vec<u8>> {
+        self.read(id, None, len, 1)
+    }
+
+    /// All `len` bytes of file `id`, [`PIECE`] by piece. An error comes with where the piece
+    /// begins that could not be read.
+    pub fn read_pieces(&self, id: &str, len: u64) -> std::result::Result<Vec<u8>, (u64, Error)> {
+        let mut out = Vec::with_capacity((len as usize).min(64 << 20));
+        while (out.len() as u64) < len {
+            let at = out.len() as u64;
+            let piece = self
+                .read_range(id, at, PIECE.min(len - at))
+                .map_err(|e| (at, e))?;
+            out.extend_from_slice(&piece);
+        }
+        Ok(out)
+    }
+
+    fn read(&self, id: &str, range: Option<&str>, len: u64, tries: u32) -> Result<Vec<u8>> {
         use std::io::Read;
         let id = validate_remote_id("file", id)?;
         let mut last = None;
         let mut whole = false;
-        for _ in 0..3 {
-            let r = self.call("download", || {
-                let b = self.req(Method::GET, &format!("/v1/files/{id}/content"));
-                match range {
-                    Some(v) => b.header("Range", v),
-                    None => b,
-                }
-            })?;
+        for _ in 0..tries {
+            let r = self
+                .call("download", || {
+                    let b = self.req(Method::GET, &format!("/v1/files/{id}/content"));
+                    match range {
+                        Some(v) => b.header("Range", v),
+                        None => b,
+                    }
+                })
+                .map_err(|e| match e.status() {
+                    // It is shorter than it should be.
+                    Some(416) => Error::Integrity(format!("download of {id}: it ends too early")),
+                    _ => e,
+                })?;
             let mut buf = Vec::with_capacity((len as usize).min(64 << 20));
             match r.take(len.saturating_add(1)).read_to_end(&mut buf) {
                 Ok(_) if buf.len() as u64 == len => return Ok(buf),

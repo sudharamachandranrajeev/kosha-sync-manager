@@ -38,8 +38,8 @@ the same folder.
 - An error of this computer's disk while a pack is being stored stops the sync. Before, other
   files in that pack could be listed as backed up although they were not.
 - One file or folder that cannot be read no longer holds back every deletion, only those inside it.
-- A storage server that is in trouble, or a key that was withdrawn, no longer makes intact packs
-  count as damaged.
+- A storage server that is in trouble, a slow connection, or a key that was withdrawn does not
+  make intact packs count as damaged. A pack that does not get through whole is fetched in pieces.
 - A folder that is suddenly empty is treated as a missing disk, not as a wish to delete
   everything.
 - A rename that only changes capitals reaches Windows without leaving copies behind.

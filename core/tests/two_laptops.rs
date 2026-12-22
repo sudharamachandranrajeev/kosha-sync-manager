@@ -92,7 +92,8 @@ fn has(dir: &Path, contents: &[u8]) -> bool {
 }
 
 /// Remote ids of packs the storage server refuses to give out. After `cut:`, those it begins to
-/// give out and then breaks off. `whole`: every pack, but not a small part of one.
+/// give out and then breaks off. `trouble`: it refuses all but small parts. `slow`: anything big
+/// breaks off.
 type Refused = Arc<Mutex<Vec<String>>>;
 
 /// Stands in front of the storage server at `to`, and keeps back the contents of `refused`.
@@ -122,16 +123,25 @@ fn relay(mut conn: TcpStream, to: &str, refused: &Refused) -> Option<()> {
     }
     let head = String::from_utf8(head).ok()?;
     let what = head.lines().next()?;
-    let small = head.to_ascii_lowercase().contains("\r\nrange:");
+    let lower = head.to_ascii_lowercase();
+    let part = lower.lines().find_map(|l| {
+        let (from, to) = l.strip_prefix("range: bytes=")?.split_once('-')?;
+        Some(to.trim().parse::<u64>().ok()? + 1 - from.parse::<u64>().ok()?)
+    });
+    let asked = part.unwrap_or(u64::MAX);
     let why = refused.lock().unwrap().iter().find_map(|r| {
-        let id = r.trim_start_matches("cut:");
-        (what.contains(id) || r == "whole" && !small).then(|| r.clone())
+        let hit = match r.as_str() {
+            "trouble" => asked > 64 << 10,
+            "slow" => asked > 20 << 20,
+            id => what.contains(id.trim_start_matches("cut:")),
+        };
+        hit.then(|| r.clone())
     });
     if let Some(why) = why
         && what.starts_with("GET")
         && what.contains("/content")
     {
-        let answer = if why.starts_with("cut:") {
+        let answer = if why.starts_with("cut:") || why == "slow" {
             "HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\nbroken off"
         } else {
             "HTTP/1.1 500 Internal Server Error\r\nretry-after: 0\r\n\
@@ -833,7 +843,7 @@ fn a_server_in_trouble_does_not_make_packs_look_lost() {
     write(&p.da, "b.bin", &noise(66 << 20, 13));
     write(&p.da, "z.txt", b"second pack");
     sync(&p.a);
-    refused.lock().unwrap().push("whole".into());
+    refused.lock().unwrap().push("trouble".into());
     let fb = p.b.my_folders().unwrap().remove(0);
     let r = p.b.sync(&fb, SyncOptions::default(), &mut |_| true);
     assert!(r.is_err(), "{r:?}");
@@ -842,4 +852,21 @@ fn a_server_in_trouble_does_not_make_packs_look_lost() {
     assert_eq!(files(&p.da), files(&p.db));
     let packs = p.b.hub.packs().unwrap();
     assert!(packs.len() > 1 && packs.values().all(|p| p.bad.is_none()));
+}
+
+/// A connection too slow for a whole pack in one go still gets everything, and no pack is blamed.
+#[test]
+#[ignore]
+fn a_slow_connection_gets_there_in_pieces() {
+    let refused = Refused::default();
+    let p = pair_with("slow", |url| refusing(&url, refused.clone()));
+    write(&p.da, "a.txt", b"small pack");
+    sync(&p.a);
+    write(&p.da, "b.bin", &noise(66 << 20, 17));
+    sync(&p.a);
+    refused.lock().unwrap().push("slow".into());
+    let r = sync(&p.b);
+    assert!(r.failed.is_empty(), "{r:?}");
+    assert_eq!(files(&p.da), files(&p.db));
+    assert!(p.b.hub.packs().unwrap().values().all(|p| p.bad.is_none()));
 }

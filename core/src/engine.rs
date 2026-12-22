@@ -402,38 +402,48 @@ pub(crate) fn sync_lock(home: &Path, patience: Option<Duration>) -> Result<File>
 }
 
 /// Whether a pack is damaged or gone. An error says nothing about the pack: a revoked key or a
-/// server in trouble must not make intact packs look lost.
+/// server in trouble must not make intact packs look lost, nor must a slow connection.
 fn is_lost(td: &Teldrive, packs: &HashMap<String, PackRow>, id: &str, p: &PackRow) -> Result<bool> {
-    match td.read_all(&p.remote, p.size) {
-        Ok(b) => Ok(blake3::hash(&b).to_hex().as_str() != p.hash),
-        Err(e) if matches!(e.status(), Some(404 | 410)) => Ok(true),
-        // The server cannot give out this one. That is the pack's fault only if it gives out
-        // others like it: a server in trouble may still manage a few bytes.
-        Err(e) if blames_pack(&e) => {
-            let mut others: Vec<&PackRow> = packs
-                .iter()
-                .filter(|(o, q)| *o != id && q.bad.is_none() && q.size > 0 && !q.remote.is_empty())
-                .map(|(_, q)| q)
-                .collect();
-            others.sort_by_key(|q| std::cmp::Reverse(q.size));
-            for q in others.into_iter().take(3) {
-                match td.read_all(&q.remote, q.size) {
-                    Ok(b) if blake3::hash(&b).to_hex().as_str() == q.hash => {
-                        // The server is well now. Was it when it was asked for this one?
-                        return match td.read_all(&p.remote, p.size) {
-                            Ok(b) => Ok(blake3::hash(&b).to_hex().as_str() != p.hash),
-                            Err(e) if blames_pack(&e) => Ok(true),
-                            Err(e) => Err(e),
-                        };
-                    }
-                    Err(o) if o.is_offline() => break,
-                    _ => {}
-                }
-            }
-            Err(e)
-        }
-        Err(e) => Err(e),
+    let gone = |e: &Error| matches!(e.status(), Some(404 | 410));
+    let differs = |b: Vec<u8>| blake3::hash(&b).to_hex().as_str() != p.hash;
+    match td.read_whole(&p.remote, p.size) {
+        Ok(b) => return Ok(differs(b)),
+        Err(e) if gone(&e) => return Ok(true),
+        Err(e) if blames_pack(&e) => {}
+        Err(e) => return Err(e),
     }
+    // Which piece does not come?
+    let (at, e) = match td.read_pieces(&p.remote, p.size) {
+        Ok(b) => return Ok(differs(b)),
+        Err((_, e)) if gone(&e) => return Ok(true),
+        Err((at, e)) if blames_pack(&e) => (at, e),
+        Err((_, e)) => return Err(e),
+    };
+    // That is the pack's fault only if as much of another pack does come, and this piece still
+    // does not after that.
+    let want = crate::teldrive::PIECE.min(p.size - at);
+    let mut others: Vec<&PackRow> = packs
+        .iter()
+        .filter(|(o, q)| *o != id && q.bad.is_none() && q.size > 0 && !q.remote.is_empty())
+        .map(|(_, q)| q)
+        .collect();
+    // (In no order beyond this, so that the next look tries others.)
+    others.sort_by_key(|q| std::cmp::Reverse(q.size.min(want)));
+    for q in others.into_iter().take(3) {
+        let len = q.size.min(want);
+        match td.read_range(&q.remote, 0, len) {
+            Ok(_) => {
+                return match td.read_range(&p.remote, at, len) {
+                    Err(e) if gone(&e) || blames_pack(&e) => Ok(true),
+                    Err(e) => Err(e),
+                    Ok(_) => Err(e),
+                };
+            }
+            Err(Error::Network(_)) => break,
+            Err(_) => {}
+        }
+    }
+    Err(e)
 }
 
 /// Whether an error may be the fault of the pack that was read.
@@ -721,6 +731,7 @@ impl Kosha {
         for (head, snap) in todo {
             let got = fetch_snap_bytes(&keys, &mut fetch, &snap)
                 .and_then(|bytes| crate::snap::decode_into_local(&bytes, local, &me));
+            let read = got.is_ok();
             if let Err(e) = got {
                 if !blames_pack(&e) {
                     return Err(e);
@@ -760,6 +771,9 @@ impl Kosha {
             // After the list itself, so that a sync that began while it was being taken in still
             // finds out.
             local.set(&format!("news:{}", head.root), &snap.hash)?;
+            if read {
+                local.unset(&format!("unread:{}", snap.hash))?;
+            }
             local.mark_snap_applied(&snap.hash, now_secs())?;
         }
         Ok(())
@@ -2248,12 +2262,14 @@ impl Kosha {
         let packs = self.hub.packs()?;
         let mut fetch = Fetcher::new(&td, &packs, HashMap::new());
         // (A chunk list in a lost pack cannot protect anything any more. But nothing is removed
-        // while one is only refused, not known to be gone or damaged: it may come back.)
+        // while one is only refused, not known to be gone or damaged: it may come back. Nor while
+        // a device's list was never read here: nobody knows what it needs.)
         let mut sure = true;
         let mut used: HashSet<String> = HashSet::new();
         // Protect packs referenced by active snapshot heads (base + deltas).
         for h in self.hub.heads()?.values() {
             for s in h.base.iter().chain(h.deltas.iter()) {
+                sure &= local.get(&format!("unread:{}", s.hash))?.is_none();
                 for c in s.chunks.iter().chain(s.manifest.iter()) {
                     used.insert(c.pack().to_string());
                 }

@@ -292,6 +292,12 @@ impl Local {
             .optional()?)
     }
 
+    pub fn unset(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM state WHERE key = ?", [key])?;
+        Ok(())
+    }
+
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO state (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
