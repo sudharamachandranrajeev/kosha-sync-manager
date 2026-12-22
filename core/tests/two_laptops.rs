@@ -375,11 +375,19 @@ fn many_small_changes_stay_compact() {
 #[test]
 #[ignore]
 fn a_long_upload_does_not_overwrite_what_arrives() {
-    let p = pair("long");
-    for f in ["m-edited.txt", "n-deleted.txt"] {
-        write(&p.da, f, b"old");
+    let mut p = pair("long");
+    if p.a.hub.device_id().unwrap() > p.b.hub.device_id().unwrap() {
+        std::mem::swap(&mut p.a, &mut p.b);
+        std::mem::swap(&mut p.da, &mut p.db);
     }
-    sync(&p.a);
+    write(&p.da, "n-deleted.txt", b"old");
+    // Many versions within a second put the numbers ahead of the clock. So both edits below get
+    // the same number, and B's wins until A has settled it.
+    for i in 0..9 {
+        write(&p.da, "m-edited.txt", format!("draft {i}").as_bytes());
+        tick();
+        sync(&p.a);
+    }
     sync(&p.b);
     tick();
     write(&p.da, "a-first.txt", b"first in the queue");

@@ -418,7 +418,14 @@ fn is_lost(td: &Teldrive, packs: &HashMap<String, PackRow>, id: &str, p: &PackRo
             others.sort_by_key(|q| std::cmp::Reverse(q.size));
             for q in others.into_iter().take(3) {
                 match td.read_all(&q.remote, q.size) {
-                    Ok(b) if blake3::hash(&b).to_hex().as_str() == q.hash => return Ok(true),
+                    Ok(b) if blake3::hash(&b).to_hex().as_str() == q.hash => {
+                        // The server is well now. Was it when it was asked for this one?
+                        return match td.read_all(&p.remote, p.size) {
+                            Ok(b) => Ok(blake3::hash(&b).to_hex().as_str() != p.hash),
+                            Err(e) if blames_pack(&e) => Ok(true),
+                            Err(e) => Err(e),
+                        };
+                    }
                     Err(o) if o.is_offline() => break,
                     _ => {}
                 }
@@ -2240,7 +2247,9 @@ impl Kosha {
         let old_versions: HashSet<String> = old_versions.into_iter().collect();
         let packs = self.hub.packs()?;
         let mut fetch = Fetcher::new(&td, &packs, HashMap::new());
-        // (A chunk list in a lost pack cannot protect anything any more.)
+        // (A chunk list in a lost pack cannot protect anything any more. But nothing is removed
+        // while one is only refused, not known to be gone or damaged: it may come back.)
+        let mut sure = true;
         let mut used: HashSet<String> = HashSet::new();
         // Protect packs referenced by active snapshot heads (base + deltas).
         for h in self.hub.heads()?.values() {
@@ -2251,7 +2260,7 @@ impl Kosha {
                 if s.manifest.is_some() {
                     match snap_chunks(&keys, &mut fetch, s) {
                         Ok(cs) => used.extend(cs.iter().map(|c| c.pack().to_string())),
-                        Err(e) if self.lost_pack(&mut fetch, &e)? => {}
+                        Err(e) if self.lost_pack(&mut fetch, &e)? => sure &= e.is_damage(),
                         Err(e) => return Err(e),
                     }
                 }
@@ -2265,7 +2274,7 @@ impl Kosha {
             if let Some(m) = &r.manifest {
                 match listed_packs(&keys, &mut fetch, &local, &r, m) {
                     Ok(ps) => used.extend(ps),
-                    Err(e) if self.lost_pack(&mut fetch, &e)? => {}
+                    Err(e) if self.lost_pack(&mut fetch, &e)? => sure &= e.is_damage(),
                     Err(e) => return Err(e),
                 }
             }
@@ -2289,7 +2298,7 @@ impl Kosha {
             if let Some(m) = &r.manifest {
                 match listed_packs(&keys, &mut fetch, &local, r, m) {
                     Ok(ps) => used.extend(ps),
-                    Err(e) if self.lost_pack(&mut fetch, &e)? => {}
+                    Err(e) if self.lost_pack(&mut fetch, &e)? => sure &= e.is_damage(),
                     Err(e) => return Err(e),
                 }
             }
@@ -2310,7 +2319,7 @@ impl Kosha {
                     self.hub.put_pack(id, &row)?;
                     report.packs_kept += 1;
                 }
-                (false, Some(t)) if now >= t.saturating_add(DROP_GRACE) => {
+                (false, Some(t)) if sure && now >= t.saturating_add(DROP_GRACE) => {
                     if !p.remote.is_empty() {
                         td.trash(&p.remote)?;
                     }
@@ -2962,9 +2971,13 @@ impl Pusher<'_> {
             return self.flush(progress);
         }
         // A change that was waiting to be published before this sync, and is changed again by it,
-        // gets its final version number only when it is recorded.
+        // gets its final version number only when it is recorded. So does one that meets another
+        // device's newer version, heard of since (the window looks at the lists as well).
         for (r, _) in &self.waiting {
-            if self.local.is_unpublished(root, &r.path)? {
+            let newer = |now: FileRow| now.updated > r.prev;
+            if self.local.is_unpublished(root, &r.path)?
+                || self.local.index_row(root, &r.path)?.is_some_and(newer)
+            {
                 self.flush(progress)?;
                 break;
             }
